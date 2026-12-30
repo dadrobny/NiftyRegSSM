@@ -121,6 +121,7 @@ add_library(_reg_compute ${NIFTYREG_LIBRARY_TYPE}
   Compute.cpp
   Optimiser.cpp
   MeasureCreator.cpp
+  ShapeModel.cpp
 )
 target_link_libraries(_reg_compute
   _reg_blockMatching
