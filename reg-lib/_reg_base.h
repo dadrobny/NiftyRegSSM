@@ -134,6 +134,7 @@ protected:
 
 public:
     reg_base(int refTimePoints, int floTimePoints);
+    virtual ~reg_base() = default;
 
     virtual void Run();
     virtual vector<NiftiImage> GetWarpedImage() = 0;

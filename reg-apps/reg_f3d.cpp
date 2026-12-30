@@ -270,6 +270,10 @@ int main(int argc, char **argv) {
             reg.reset(new reg_f3d2<PrecisionType>(referenceImage->nt, floatingImage->nt));
             useVelocityField = true;
         } else if (strcmp(argv[i], "-ssm") == 0 || strcmp(argv[i], "--ssm") == 0) {
+            if (i + 1 == argc) {
+                NR_ERROR("The -ssm option needs a filename");
+                return EXIT_FAILURE;
+            }
             const NiftiImage modelImage = reg_io_ReadImageFile(argv[++i]);
             if (!modelImage) {
                 NR_ERROR("Error when reading the shape model: " << argv[i]);
@@ -363,6 +367,10 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "-cpp") == 0 || (strcmp(argv[i], "--cpp") == 0)) {
             outputCPPImageName = argv[++i];
         } else if (strcmp(argv[i], "-ssmout") == 0 || strcmp(argv[i], "--ssmout") == 0) {
+            if (i + 1 == argc) {
+                NR_ERROR("The -ssmout option needs a filename");
+                return EXIT_FAILURE;
+            }
             outputModeWeightsName = argv[++i];
         } else if (strcmp(argv[i], "-maxit") == 0 || strcmp(argv[i], "--maxit") == 0) {
             reg->SetMaximalIterationNumber(atoi(argv[++i]));

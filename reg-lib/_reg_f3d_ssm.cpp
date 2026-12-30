@@ -56,6 +56,8 @@ void reg_f3d_ssm::Initialise() {
         model.ApplyPose(*affineTransformation);
     inputControlPointGrid = model.CreateGrid();
     reg_f3d<float>::Initialise();
+    // The final warping uses the input image, which the pyramid leaves out if the last levels are not performed
+    CheckGridCoversImage(controlPointGrid, inputReference);
     for (const NiftiImage& reference: referencePyramid)
         CheckGridCoversImage(controlPointGrid, reference);
     NR_FUNC_CALLED();

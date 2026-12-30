@@ -317,6 +317,17 @@ TEST_CASE("Shape model registration refuses what does not fit the model", "[vali
         reg.SetReferenceImage(reference);
         requireRejected("does not match the space of the reference image");
     }
+    SECTION("Reference image larger than the grid, but not at the only level performed") {
+        // The last voxel is the 66th at full resolution and the 65th at half resolution; the grid covers 65 voxels
+        const Problem problem2d = MakeProblem(false, false);
+        NiftiImage reference({66, 64}, NIFTI_TYPE_FLOAT32);
+        setIdentitySform(reference);
+        Registration reg2d(problem2d);
+        reg2d.SetReferenceImage(reference);
+        reg2d.SetReferenceMask({});
+        reg2d.SetLevelToPerform(1);
+        REQUIRE_THROWS_WITH(reg2d.Run(), ContainsSubstring("does not match the space of the reference image"));
+    }
     SECTION("Reference image larger than the grid") {
         NiftiImage reference({36, 36, 48}, NIFTI_TYPE_FLOAT32);
         setIdentitySform(reference);

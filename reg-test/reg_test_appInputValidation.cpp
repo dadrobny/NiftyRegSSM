@@ -727,6 +727,8 @@ TEST_CASE("reg_f3d refuses invalid shape model options", "[apps][validation][ssm
         RequireRejected(Run(in.scratch, "reg_f3d", args), diagnosis);
         REQUIRE_FALSE(std::filesystem::exists(cpp));
     };
+    requireRejected({ "-ssm" }, "The -ssm option needs a filename");
+    requireRejected({ "-ssm", model, "-ssmout" }, "The -ssmout option needs a filename");
     requireRejected({ "-ssm", missing }, "Error when reading the shape model: " + missing);
     requireRejected({ "-ssm", model, "-vel" }, "The -ssm and -vel options can't be used together");
     requireRejected({ "-vel", "-ssm", model }, "The -ssm and -vel options can't be used together");
