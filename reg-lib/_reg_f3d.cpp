@@ -193,10 +193,11 @@ void reg_f3d<T>::Initialise() {
         // The control point grid image is initialised with the provided grid
         controlPointGrid = inputControlPointGrid;
         // The final grid spacing is computed
-        spacing[0] = controlPointGrid->dx / powf(2, this->levelNumber - 1);
-        spacing[1] = controlPointGrid->dy / powf(2, this->levelNumber - 1);
+        const float refinement = gridRefinement ? powf(2, this->levelNumber - 1) : 1;
+        spacing[0] = controlPointGrid->dx / refinement;
+        spacing[1] = controlPointGrid->dy / refinement;
         if (controlPointGrid->nz > 1)
-            spacing[2] = controlPointGrid->dz / powf(2, this->levelNumber - 1);
+            spacing[2] = controlPointGrid->dz / refinement;
     }
 
     // Print out some global information about the registration
