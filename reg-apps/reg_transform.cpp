@@ -1281,6 +1281,10 @@ int main(int argc, char **argv) {
         mat44 affine;
         NiftiImage referenceImage = reg_io_ReadImageFile(param->referenceImageName, true);
         NiftiImage floatingImage = reg_io_ReadImageFile(param->referenceImage2Name, true);
+        if (!referenceImage || !floatingImage) {
+            NR_ERROR("Error when reading the image: " << (referenceImage ? param->referenceImage2Name : param->referenceImageName));
+            return EXIT_FAILURE;
+        }
         reg_tool_ReadAffineFile(&affine, referenceImage, floatingImage, param->inputTransName, true);
         reg_tool_WriteAffineFile(&affine, param->outputTransName);
     }

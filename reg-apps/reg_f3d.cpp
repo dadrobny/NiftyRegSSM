@@ -555,6 +555,10 @@ int main(int argc, char **argv) {
             reg->SetKLDWeight(tp, w);
         } else if (strcmp(argv[i], "-wSim") == 0 || strcmp(argv[i], "--wSim") == 0) {
             NiftiImage refLocalWeightSim = reg_io_ReadImageFile(argv[++i]);
+            if (!refLocalWeightSim) {
+                NR_ERROR("Error when reading the local weight image: " << argv[i]);
+                return EXIT_FAILURE;
+            }
             reg->SetLocalWeightSim(std::move(refLocalWeightSim));
         } else if (strcmp(argv[i], "-pad") == 0 || strcmp(argv[i], "--pad") == 0) {
             reg->SetWarpedPaddingValue((float)atof(argv[++i]));

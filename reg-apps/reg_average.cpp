@@ -254,6 +254,10 @@ int compute_nrr_demean(nifti_image *demean_field,
    for(size_t t=0; t<transformationNumber; ++t){
       // read the transformation
       NiftiImage transformation = reg_io_ReadImageFile(inputNRRName[t]);
+      if(!transformation){
+         NR_ERROR("Error when reading the transformation: " << inputNRRName[t]);
+         return EXIT_FAILURE;
+      }
       // The transformation is evaluated or composed into a field dimensioned from the reference image
       if(!reg_haveSameDimensionality(demean_field, transformation)){
          NR_ERROR(reg_dimensionalityMismatchMessage(demean_field, "reference image", transformation, "transformation "s + inputNRRName[t]));
@@ -372,6 +376,10 @@ int compute_average_image(nifti_image *averageImage,
       // Compute the transformation if required
       if(inputNRRName!=nullptr){
          NiftiImage current_transformation = reg_io_ReadImageFile(inputNRRName[i]);
+         if(!current_transformation){
+            NR_ERROR("Error when reading the transformation: " << inputNRRName[i]);
+            return EXIT_FAILURE;
+         }
          // The transformation is evaluated or composed into a field dimensioned from the reference image
          if(!reg_haveSameDimensionality(averageImage, current_transformation)){
             NR_ERROR(reg_dimensionalityMismatchMessage(averageImage, "reference image", current_transformation, "transformation "s + inputNRRName[i]));
@@ -431,6 +439,10 @@ int compute_average_image(nifti_image *averageImage,
       warpedImage->data = malloc(warpedImage->nvox*warpedImage->nbyper);
       // Read the input image
       NiftiImage current_input_image = reg_io_ReadImageFile(inputImageName[i]);
+      if(!current_input_image){
+         NR_ERROR("Error when reading the input image: " << inputImageName[i]);
+         return EXIT_FAILURE;
+      }
       // The image is sampled through a field and into a warped image both dimensioned from the
       // reference image
       if(!reg_haveSameDimensionality(averageImage, current_input_image)){
@@ -716,6 +728,10 @@ int main(int argc, char **argv)
       if(referenceImageName==nullptr)
          referenceImageName=input_image_names[0];
       avg_output_image = reg_io_ReadImageFile(referenceImageName);
+      if(!avg_output_image){
+         NR_ERROR("Error when reading the reference image: " << referenceImageName);
+         return EXIT_FAILURE;
+      }
       // clean the data and reallocate them
       free(avg_output_image->data);
       avg_output_image->scl_slope=1.f;

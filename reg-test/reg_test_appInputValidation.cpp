@@ -532,3 +532,33 @@ TEST_CASE("reg_transform -land applies an affine to landmarks outside the refere
         }
     }
 }
+
+TEST_CASE("Tools report an image that cannot be read", "[apps][validation]") {
+    // The reader used to dereference the null image that niftilib returns, so every tool ended with a
+    // segmentation fault before its own check
+    const Inputs in;
+    const std::string out = in.Out("out.nii"), missing = in.Out("missing.nii"), empty = in.Out("empty.nii");
+    { std::ofstream file(empty); }
+    const auto requireRejected = [&](const std::string& app, const vector<std::string>& args) {
+        RequireRejected(Run(in.scratch, app, args), "Error when reading the");
+        REQUIRE_FALSE(std::filesystem::exists(out));
+    };
+
+    for (const auto& unreadable : { missing, empty }) {
+        SECTION(unreadable == missing ? "Missing file" : "Empty file") {
+            requireRejected("reg_measure", { "-ref", unreadable, "-flo", in.flo3d, "-ncc" });
+            requireRejected("reg_resample", { "-ref", in.ref3d, "-flo", unreadable, "-res", out });
+            requireRejected("reg_jacobian", { "-trans", unreadable, "-jac", out });
+            requireRejected("reg_tools", { "-in", in.ref3d, "-add", unreadable, "-out", out });
+            requireRejected("reg_f3d", { "-ref", in.ref3d, "-flo", unreadable, "-cpp", out });
+            requireRejected("reg_f3d", { "-ref", in.ref3d, "-flo", in.flo3d, "-wSim", unreadable, "-cpp", out });
+            requireRejected("reg_transform", { "-ref", in.ref3d, "-def", unreadable, out });
+            requireRejected("reg_transform", { "-flirtAff2NR", in.affine, unreadable, in.flo3d, out });
+            requireRejected("reg_transform", { "-flirtAff2NR", in.affine, in.ref3d, unreadable, out });
+            requireRejected("reg_average", { out, "-avg", in.ref3d, unreadable });
+            requireRejected("reg_average", { out, "-avg_tran", unreadable, in.cpp3d, in.flo3d, in.cpp3d, in.flo3d });
+            requireRejected("reg_average", { out, "-avg_tran", in.ref3d, unreadable, in.flo3d, in.cpp3d, in.flo3d });
+            requireRejected("reg_average", { out, "-demean", in.ref3d, unreadable, in.flo3d, in.cpp3d, in.flo3d });
+        }
+    }
+}
