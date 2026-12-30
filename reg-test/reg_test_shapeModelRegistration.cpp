@@ -15,7 +15,7 @@
       - GRADIENT: the gradient of the weights is compared to central differences of the objective function. The
         bending and linear energies are smooth functions of the grid with exact gradients. The gradient of the
         SSD is approximate, as it interpolates the gradient of the floating image, so it has to be within 10%.
-        The NMI of such small images is too irregular for finite differences; the recovery in 2D relies on it.
+        The NMI of such small images is too irregular for finite differences; the recovery relies on it.
       - STEP: a unit step moves the furthest control point by 1 mm, which the stopping criterion relies on.
       - RECOVERY: the known weights are found from zero weights, over two levels, and the output grid is the one
         that the posed model generates from the output weights.
@@ -80,7 +80,7 @@ NiftiImage MakeModelImage(const NiftiImage& identityGrid) {
 Problem MakeProblem(const bool is3d, const bool anisotropic) {
     // The pyramid only downsamples the axes of the 2D image, which keeps the 3D one small
     using Dims = vector<NiftiImage::dim_t>;
-    NiftiImage reference(is3d ? Dims{32, 24, 24} : Dims{64, 64}, NIFTI_TYPE_FLOAT32);
+    NiftiImage reference(is3d ? Dims{36, 36, 36} : Dims{64, 64}, NIFTI_TYPE_FLOAT32);
     if (anisotropic)
         setAnisotropicSform(reference);
     else
@@ -259,8 +259,8 @@ TEST_CASE("Shape model registration recovers known weights", "[unit]") {
                     // The penalty terms would move the optimum away from the known weights
                     reg.SetBendingEnergyWeight(0);
                     reg.SetLinearEnergyWeight(0);
-                    // The default NMI is slow to optimise in 3D in a Debug build
-                    if (problem.reference->nz > 1)
+                    // The default NMI is slow to optimise in 3D in a Debug build, so it is only used once there
+                    if (problem.reference->nz > 1 && !useConjugateGradient)
                         reg.UseSSD(0, true);
                     if (!useConjugateGradient)
                         reg.DoNotUseConjugateGradient();
@@ -269,8 +269,8 @@ TEST_CASE("Shape model registration recovers known weights", "[unit]") {
                     const vector<float>& weights = reg.GetModeWeights();
                     for (size_t k = 0; k < kWeights.size(); ++k) {
                         INFO("mode " << k << ": " << weights[k] << " instead of " << kWeights[k]);
-                        // Less than 0.2 mm for the largest mode: the interpolation shifts the optimum slightly
-                        REQUIRE(std::abs(weights[k] - kWeights[k]) < 0.08f);
+                        // About 0.1 mm for the largest mode: the interpolation shifts the optimum slightly
+                        REQUIRE(std::abs(weights[k] - kWeights[k]) < 0.05f);
                     }
 
                     ShapeModel model(problem.modelImage);
@@ -318,7 +318,7 @@ TEST_CASE("Shape model registration refuses what does not fit the model", "[vali
         requireRejected("does not match the space of the reference image");
     }
     SECTION("Reference image larger than the grid") {
-        NiftiImage reference({32, 24, 30}, NIFTI_TYPE_FLOAT32);
+        NiftiImage reference({36, 36, 48}, NIFTI_TYPE_FLOAT32);
         setIdentitySform(reference);
         reg.SetReferenceImage(reference);
         reg.SetReferenceMask({});
