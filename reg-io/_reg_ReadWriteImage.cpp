@@ -59,6 +59,7 @@ NiftiImage reg_io_ReadImageFile(const char *filename, const bool onlyHeader) {
     switch (fileFormat) {
     case NR_NII_FORMAT:
         image = nifti_image_read(filename, !onlyHeader);
+        if (!image) return {};
         reg_hack_filename(image, filename);
         break;
     case NR_PNG_FORMAT:

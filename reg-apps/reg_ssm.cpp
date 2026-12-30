@@ -1,6 +1,6 @@
 #include "_reg_ReadWriteImage.h"
 #include "ShapeModel.h"
-#include <filesystem>
+#include <charconv>
 
 static void Usage(const char *exec) {
     NR_INFO("* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * *");
@@ -32,14 +32,16 @@ static void Usage(const char *exec) {
 static bool ParseNumber(const char *text, float& value) {
     char *end;
     value = strtof(text, &end);
-    return end != text && *end == '\0';
+    return end != text && *end == '\0' && std::isfinite(value);
 }
 
-static int ParsePositiveInteger(const std::string& option, const char *text) {
-    float value;
-    if (!ParseNumber(text, value) || value < 1 || value != floor(value))
+static int ParsePositiveInteger(const std::string& option, const std::string& text) {
+    int value = 0;
+    const char *end = text.data() + text.size();
+    const auto result = std::from_chars(text.data(), end, value);
+    if (result.ec != std::errc() || result.ptr != end || value < 1)
         NR_FATAL_ERROR("The " + option + " option needs a positive integer: " + text);
-    return static_cast<int>(value);
+    return value;
 }
 
 static ShapeModel::Pose ParsePose(const std::string& name) {
@@ -53,10 +55,10 @@ static ShapeModel::Pose ParsePose(const std::string& name) {
 }
 
 static NiftiImage ReadImage(const std::string& fileName) {
-    // The reader cannot be given a missing file
-    if (!std::filesystem::is_regular_file(fileName))
-        NR_FATAL_ERROR("The file does not exist: " + fileName);
-    return reg_io_ReadImageFile(fileName.c_str());
+    NiftiImage image = reg_io_ReadImageFile(fileName.c_str());
+    if (!image)
+        NR_FATAL_ERROR("Error when reading the image: " + fileName);
+    return image;
 }
 
 static int Run(const int argc, char **argv) {

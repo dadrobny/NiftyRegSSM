@@ -654,12 +654,18 @@ TEST_CASE("reg_ssm refuses invalid inputs", "[apps][validation][ssm]") {
         requireRejected({ "-model", in.cpp3d, "-out", out, "-modes", "1" }, "The -modes option is only used with -train");
         requireRejected({ "-model", in.cpp3d, "-out", out, "-w", "one" }, "The -w option needs at least one number");
         requireRejected(grids.Arguments({ "-out", out, "-modes", "-1" }), "The -modes option needs a positive integer");
-        requireRejected(grids.Arguments({ "-out", out, "-modes", "1.5" }), "The -modes option needs a positive integer");
+        requireRejected({ "-model", in.cpp3d, "-out", out, "-w", "nan" }, "The -w option needs at least one number");
+        requireRejected({ "-model", in.cpp3d, "-out", out, "-w", "1", "1e100" }, "Unknown parameter: 1e100");
+        for (const auto& number : { "1.5", "1.00000001", "2147483648" })
+            requireRejected(grids.Arguments({ "-out", out, "-modes", number }), "The -modes option needs a positive integer");
         requireRejected(grids.Arguments({ "-out", out, "-pose", "similarity" }), "rigid, affine or none");
         requireRejected(grids.Arguments({ "-out", out, "-unknown" }), "Unknown parameter: -unknown");
     }
     SECTION("Files") {
-        requireRejected(grids.Arguments({ "-out", out, "-rmask", missing }), "The file does not exist: " + missing);
+        requireRejected(grids.Arguments({ "-out", out, "-rmask", missing }), "Error when reading the image: " + missing);
+        const std::string empty = in.Out("empty.nii");
+        { std::ofstream file(empty); }
+        requireRejected({ "-train", grids.files[0], empty, "-out", out }, "Error when reading the image: " + empty);
         requireRejected({ "-train", grids.files[0], in.cpp2d, "-out", out }, "Training grid 2 and training grid 1 have different geometries");
         requireRejected({ "-train", grids.files[0], in.def3d, "-out", out }, "Training grid 2 is not a cubic B-spline control point grid");
         requireRejected(grids.Arguments({ "-out", out, "-rmask", in.mask2d }), kMismatch);
