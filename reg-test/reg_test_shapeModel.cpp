@@ -220,6 +220,17 @@ TEST_CASE("Shape model removes the pose of its training grids", "[unit]") {
             RequireSameModel(ShapeModel(movedGrids, ShapeModel::Pose::Affine),
                              ShapeModel(grids, ShapeModel::Pose::Affine));
         }
+        SECTION(name + " single voxel mask") {
+            // The support of one voxel is enough to estimate either pose, even at the corner of the image
+            NiftiImage mask(reference, NiftiImage::Copy::ImageInfoAndAllocData);
+            mask.data()[0] = 1;
+            for (const auto pose: {ShapeModel::Pose::Rigid, ShapeModel::Pose::Affine}) {
+                vector<NiftiImage> movedGrids = grids;
+                for (int n = 0; n < 4; ++n)
+                    ApplyAffineToGrid(movedGrids[n], MakeRigid(is3d, 0.2f * n - 0.3f, 3.f * n - 4.f));
+                RequireSameModel(ShapeModel(movedGrids, pose, mask), ShapeModel(grids, pose, mask));
+            }
+        }
         SECTION(name + " size") {
             // Size is part of the shape unless an affine is removed
             vector<NiftiImage> scaledGrids(3, grid);
@@ -409,6 +420,12 @@ TEST_CASE("Shape model rejects invalid inputs", "[unit]") {
             NiftiImage mask(reference, NiftiImage::Copy::ImageInfoAndAllocData);
             REQUIRE_THROWS_WITH(ShapeModel(grids, ShapeModel::Pose::Rigid, mask),
                                 ContainsSubstring("does not overlap"));
+            // One voxel beyond the last control point: the spline is not defined there
+            NiftiImage outsideMask(mask);
+            outsideMask.data()[0] = 1;
+            outsideMask->sto_xyz.m[0][3] = grid->sto_xyz.m[0][3] - 0.5f * grid->dx;
+            REQUIRE_THROWS_WITH(ShapeModel(grids, ShapeModel::Pose::Rigid, outsideMask),
+                                ContainsSubstring("does not overlap"));
             const NiftiImage otherMask(vector<NiftiImage::dim_t>(grid->nz > 1 ? 2 : 3, 22), NIFTI_TYPE_UINT8);
             REQUIRE_THROWS_WITH(ShapeModel(grids, ShapeModel::Pose::Rigid, otherMask), ContainsSubstring("mask"));
 
@@ -426,6 +443,11 @@ TEST_CASE("Shape model rejects invalid inputs", "[unit]") {
             REQUIRE_THROWS_WITH(model.UpdateGrid({1.f}, generated), ContainsSubstring("number of weights"));
             NiftiImage otherGrid = CreateControlPointGrid(reference, 3.f);
             REQUIRE_THROWS_WITH(model.UpdateGrid({1.f, 1.f}, otherGrid), ContainsSubstring("does not match"));
+            NiftiImage emptyGrid, unallocatedGrid(generated, NiftiImage::Copy::ImageInfo);
+            for (NiftiImage *invalidGrid: {&emptyGrid, &unallocatedGrid}) {
+                REQUIRE_THROWS_WITH(model.UpdateGrid({1.f, 1.f}, *invalidGrid), ContainsSubstring("is empty"));
+                REQUIRE_THROWS_WITH(model.ProjectGradient(*invalidGrid), ContainsSubstring("is empty"));
+            }
             REQUIRE_THROWS_WITH(model.ProjectGradient(otherGrid), ContainsSubstring("does not match"));
         }
     }

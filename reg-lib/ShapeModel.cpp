@@ -71,12 +71,18 @@ static vector<bool> SelectNodes(const NiftiImage& grid, const NiftiImage& mask) 
                 const float position[3]{static_cast<float>(x), static_cast<float>(y), static_cast<float>(z)};
                 float gridPosition[3];
                 Mat44Mul(voxelToGrid, position, gridPosition);
-                // A cubic B-spline depends on the four nearest control points along each axis
+                // A cubic B-spline depends on the four nearest control points along each axis. Voxels outside the
+                // grid are ignored, so each one used selects enough control points to estimate any pose
                 int first[3]{}, last[3]{};
+                bool isInside = true;
                 for (int d = 0; d < grid->nu; ++d) {
-                    first[d] = std::max(Floor<int>(gridPosition[d]) - 1, 0);
-                    last[d] = std::min(Floor<int>(gridPosition[d]) + 2, gridDims[d] - 1);
+                    const int node = Floor<int>(gridPosition[d]);
+                    isInside = isInside && node >= 0 && node < gridDims[d] - 1;
+                    first[d] = std::max(node - 1, 0);
+                    last[d] = std::min(node + 2, gridDims[d] - 1);
                 }
+                if (!isInside)
+                    continue;
                 for (int k = first[2]; k <= last[2]; ++k)
                     for (int j = first[1]; j <= last[1]; ++j)
                         for (int i = first[0]; i <= last[0]; ++i)
@@ -194,6 +200,8 @@ ShapeModel::ShapeModel(const NiftiImage& modelImage): model(modelImage) {
 }
 /* *************************************************************** */
 void ShapeModel::CheckGrid(const NiftiImage& grid) const {
+    if (!grid || !grid->data)
+        NR_FATAL_ERROR("The control point grid is empty");
     if (!HaveSameGeometry(grid, model) || grid->datatype != NIFTI_TYPE_FLOAT32)
         NR_FATAL_ERROR("The control point grid does not match the shape model");
 }
