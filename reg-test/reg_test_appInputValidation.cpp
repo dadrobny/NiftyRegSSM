@@ -716,6 +716,34 @@ TEST_CASE("reg_f3d optimises the mode weights of a shape model", "[apps][ssm]") 
     }
 }
 
+TEST_CASE("reg_f3d penalises the distance to a shape model", "[apps][ssm]") {
+    const Inputs in;
+    const std::string modelFile = in.Out("model.nii"), weightFile = in.Out("weights.txt"), cpp = in.Out("cpp.nii");
+    const TrainingGrids grids(in.scratch, in.cpp3d);
+    RequireCompleted(Run(in.scratch, "reg_ssm", grids.Arguments({ "-out", modelFile })), modelFile);
+    ShapeModel model(reg_io_ReadImageFile(modelFile.c_str()));
+    model.SetTolerance(0.5f);
+    const auto run = [&](const vector<std::string>& options) {
+        vector<std::string> args{ "-ref", in.ref3d, "-flo", in.flo3d, "-rmask", in.mask3d, "-ssm", modelFile, "-ssmout", weightFile,
+                                  "-ln", "2", "-maxit", "10", "-cpp", cpp, "-res", in.Out("res.nii") };
+        args.insert(args.end(), options.begin(), options.end());
+        const RunResult result = Run(in.scratch, "reg_f3d", args);
+        RequireCompleted(result, cpp);
+        REQUIRE_THAT(result.output, ContainsSubstring("wSSM"));
+        const NiftiImage grid = reg_io_ReadImageFile(cpp.c_str());
+        std::ifstream file(weightFile);
+        for (const float expected : model.EstimateWeights(grid)) {
+            float weight;
+            REQUIRE(file >> weight);
+            REQUIRE(std::abs(weight - expected) < 1e-3f);
+        }
+        return model.GetPenalty(grid);
+    };
+    const double loose = run({ "-ssmfree", "-ssmtol", "0.5", "-ssmw", "0.0001" });
+    const double tight = run({ "-ssmfree", "-ssmtol", "0.5", "-ssmw", "0.5" });
+    REQUIRE(tight < loose);
+}
+
 TEST_CASE("reg_f3d refuses invalid shape model options", "[apps][validation][ssm]") {
     const Inputs in;
     const std::string cpp = in.Out("cpp.nii"), model = in.Out("model.nii"), missing = in.Out("missing.nii");
@@ -727,10 +755,12 @@ TEST_CASE("reg_f3d refuses invalid shape model options", "[apps][validation][ssm
         RequireRejected(Run(in.scratch, "reg_f3d", args), diagnosis);
         REQUIRE_FALSE(std::filesystem::exists(cpp));
     };
-    requireRejected({ "-ssm" }, "The -ssm option needs a filename");
-    requireRejected({ "-ssm", model, "-ssmout" }, "The -ssmout option needs a filename");
+    requireRejected({ "-ssm" }, "The -ssm option needs a value");
+    requireRejected({ "-ssm", model, "-ssmout" }, "The -ssmout option needs a value");
     requireRejected({ "-ssm", missing }, "Error when reading the shape model: " + missing);
     requireRejected({ "-ssm", model, "-vel" }, "The -ssm and -vel options can't be used together");
     requireRejected({ "-vel", "-ssm", model }, "The -ssm and -vel options can't be used together");
     requireRejected({ "-ssmout", in.Out("weights.txt") }, "The -ssmout option is only used with -ssm");
+    requireRejected({ "-ssmfree" }, "The -ssmfree option is only used with -ssm");
+    requireRejected({ "-ssm", model, "-ssmtol", "1" }, "The -ssmtol option is only used with -ssmfree");
 }

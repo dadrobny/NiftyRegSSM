@@ -31,6 +31,13 @@ reg_f3d_ssm::reg_f3d_ssm(int refTimePoints, int floTimePoints, const ShapeModel&
     NR_FUNC_CALLED();
 }
 /* *************************************************************** */
+void reg_f3d_ssm::FreeLastLevel(float tolerance) {
+    if (!(tolerance > 0))
+        NR_FATAL_ERROR("The tolerance of the shape model has to be positive");
+    modelTolerance = tolerance;
+    NR_FUNC_CALLED();
+}
+/* *************************************************************** */
 void reg_f3d_ssm::CheckParameters() {
     reg_f3d<float>::CheckParameters();
 
@@ -43,6 +50,17 @@ void reg_f3d_ssm::CheckParameters() {
     if (!maskImage)
         NR_WARN_WFCT("The gradient is unreliable when the modes move the border of the images; a reference mask that "
                      "excludes the border is recommended");
+
+    // Normalise the objective function weights, now with the weight of the model
+    const float penaltySum = bendingEnergyWeight + linearEnergyWeight + landmarkRegWeight + modelWeight;
+    if (penaltySum >= 1) {
+        similarityWeight = 0;
+        bendingEnergyWeight /= penaltySum;
+        linearEnergyWeight /= penaltySum;
+        landmarkRegWeight /= penaltySum;
+        modelWeight /= penaltySum;
+    } else
+        similarityWeight = 1 - penaltySum;
     NR_FUNC_CALLED();
 }
 /* *************************************************************** */
@@ -54,6 +72,8 @@ void reg_f3d_ssm::Initialise() {
         NR_FATAL_ERROR("An input control point grid can't be used with a shape model, which defines the grid");
     if (affineTransformation)
         model.ApplyPose(*affineTransformation);
+    if (modelTolerance > 0)
+        model.SetTolerance(modelTolerance);
     inputControlPointGrid = model.CreateGrid();
     reg_f3d<float>::Initialise();
     // The final warping uses the input image, which the pyramid leaves out if the last levels are not performed
@@ -61,6 +81,12 @@ void reg_f3d_ssm::Initialise() {
     for (const NiftiImage& reference: referencePyramid)
         CheckGridCoversImage(controlPointGrid, reference);
     NR_FUNC_CALLED();
+}
+/* *************************************************************** */
+float reg_f3d_ssm::InitCurrentLevel(int currentLevel) {
+    // The constrained levels bring the grid close enough for its many control points to be optimised
+    isGridFree = modelTolerance > 0 && currentLevel == static_cast<int>(levelToPerform) - 1;
+    return reg_f3d<float>::InitCurrentLevel(currentLevel);
 }
 /* *************************************************************** */
 void reg_f3d_ssm::UpdateControlPointGrid() {
@@ -71,6 +97,9 @@ void reg_f3d_ssm::UpdateControlPointGrid() {
 }
 /* *************************************************************** */
 void reg_f3d_ssm::SetOptimiser() {
+    if (isGridFree)
+        return reg_f3d<float>::SetOptimiser();
+
     // There are few weights, so they are optimised on the CPU on every platform
     if (useConjGradient)
         optimiser.reset(new ConjugateGradient<float>());
@@ -81,24 +110,53 @@ void reg_f3d_ssm::SetOptimiser() {
     NR_FUNC_CALLED();
 }
 /* *************************************************************** */
+double reg_f3d_ssm::ComputeShapeModelPenaltyTerm() {
+    if (modelWeight <= 0)
+        return 0;
+    double value = 0;
+    if (isGridFree) {
+        value = model.GetPenalty(dynamic_cast<F3dContent&>(*con).GetControlPointGrid());
+    } else {
+        for (const float weight: modeWeights)
+            value += Square(static_cast<double>(weight)) / modeWeights.size();
+    }
+    return modelWeight * value;
+}
+/* *************************************************************** */
 double reg_f3d_ssm::GetObjectiveFunctionValue() {
-    UpdateControlPointGrid();
-    return reg_f3d<float>::GetObjectiveFunctionValue();
+    if (!isGridFree)
+        UpdateControlPointGrid();
+    currentWSsm = ComputeShapeModelPenaltyTerm();
+    return reg_f3d<float>::GetObjectiveFunctionValue() - currentWSsm;
 }
 /* *************************************************************** */
 void reg_f3d_ssm::GetObjectiveFunctionGradient() {
-    UpdateControlPointGrid();
+    if (!isGridFree)
+        UpdateControlPointGrid();
     reg_f3d<float>::GetObjectiveFunctionGradient();
-    if (!useApproxGradient) {
+    if (useApproxGradient)
+        return;
+
+    F3dContent& content = dynamic_cast<F3dContent&>(*con);
+    if (isGridFree) {
+        if (modelWeight > 0) {
+            model.AddPenaltyGradient(content.GetControlPointGrid(), modelWeight, content.GetTransformationGradient());
+            // Update the changes for GPU
+            content.UpdateTransformationGradient();
+        }
+    } else {
         // The optimiser points to the elements of modeWeightGradient, so they are changed in place
-        const vector<float> gradient =
-            model.ProjectGradient(dynamic_cast<F3dContent&>(*con).GetTransformationGradient());
-        std::copy(gradient.begin(), gradient.end(), modeWeightGradient.begin());
+        const vector<float> gradient = model.ProjectGradient(content.GetTransformationGradient());
+        for (size_t k = 0; k < gradient.size(); ++k)
+            modeWeightGradient[k] = gradient[k] + 2 * modelWeight * modeWeights[k] / gradient.size();
     }
     NR_FUNC_CALLED();
 }
 /* *************************************************************** */
 void reg_f3d_ssm::GetApproximatedGradient() {
+    if (isGridFree)
+        return reg_f3d<float>::GetApproximatedGradient();
+
     constexpr float eps = 0.01f; // in standard deviations
     for (size_t k = 0; k < modeWeights.size(); ++k) {
         const float currentValue = modeWeights[k];
@@ -113,6 +171,9 @@ void reg_f3d_ssm::GetApproximatedGradient() {
 }
 /* *************************************************************** */
 float reg_f3d_ssm::NormaliseGradient() {
+    if (isGridFree)
+        return reg_f3d<float>::NormaliseGradient();
+
     float maxGradient = 0;
     for (const float value: modeWeightGradient)
         maxGradient = std::max(maxGradient, fabs(value));
@@ -135,15 +196,36 @@ float reg_f3d_ssm::NormaliseGradient() {
 }
 /* *************************************************************** */
 void reg_f3d_ssm::UpdateParameters(float scale) {
+    if (isGridFree)
+        return reg_f3d<float>::UpdateParameters(scale);
+
     const float *bestWeights = optimiser->GetBestDof();
     for (size_t k = 0; k < modeWeights.size(); ++k)
         modeWeights[k] = bestWeights[k] + scale * modeWeightGradient[k];
     NR_FUNC_CALLED();
 }
 /* *************************************************************** */
+void reg_f3d_ssm::UpdateBestObjFunctionValue() {
+    reg_f3d<float>::UpdateBestObjFunctionValue();
+    bestWSsm = currentWSsm;
+}
+/* *************************************************************** */
+void reg_f3d_ssm::PrintInitialObjFunctionValue() {
+    reg_f3d<float>::PrintInitialObjFunctionValue();
+    NR_VERBOSE("\tincluding - (wSSM)" << bestWSsm);
+}
+/* *************************************************************** */
+void reg_f3d_ssm::PrintCurrentObjFunctionValue(float currentSize) {
+    reg_f3d<float>::PrintCurrentObjFunctionValue(currentSize);
+    NR_VERBOSE("\tincluding - (wSSM)" << bestWSsm);
+}
+/* *************************************************************** */
 void reg_f3d_ssm::CorrectTransformation() {
-    // The optimiser has restored the best weights but not their control point grid
-    UpdateControlPointGrid();
+    if (isGridFree)
+        modeWeights = model.EstimateWeights(dynamic_cast<F3dContent&>(*con).GetControlPointGrid());
+    else
+        // The optimiser has restored the best weights but not their control point grid
+        UpdateControlPointGrid();
     NR_FUNC_CALLED();
 }
 /* *************************************************************** */

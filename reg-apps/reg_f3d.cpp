@@ -81,6 +81,10 @@ void Usage(char *exec) {
     NR_INFO("\t-ssm <filename>\t\tFilename of a shape model from reg_ssm. The weights of its modes are optimised");
     NR_INFO("\t\t\t\tinstead of the control points, whose spacing is defined by the model.");
     NR_INFO("\t\t\t\tThe -aff transformation is the pose of the model. -rmask is recommended");
+    NR_INFO("\t-ssmfree\t\tTo optimise the control points at the last level, starting from the constrained result,");
+    NR_INFO("\t\t\t\twith a penalty on their distance to the model");
+    NR_INFO("\t-ssmw <float>\t\tWeight of the shape model penalty term, which also limits the mode weights [0.001]");
+    NR_INFO("\t-ssmtol <float>\t\tTypical distance in mm accepted between the control points and the model, with -ssmfree [0.3]");
     NR_INFO("\t-ssmout <filename>\tFilename of the output mode weights, in standard deviations [none]");
     NR_INFO("");
     NR_INFO("*** Regularisation options:");
@@ -263,24 +267,45 @@ int main(int argc, char **argv) {
     unique_ptr<reg_f3d<PrecisionType>> reg;
     bool useVelocityField = false;
     reg_f3d_ssm *shapeModelReg = nullptr;
+    NiftiImage shapeModelImage;
+    const char *shapeModelOption = nullptr; // any option that needs a shape model
+    bool isGridFree = false;
+    PrecisionType shapeModelWeight = 0.001f;
+    PrecisionType shapeModelTolerance = 0.3f;
+    bool isToleranceSet = false;
+    const char *outputModeWeightsName = nullptr;
+    const auto isOption = [](const char *arg, const char *name) {
+        return strcmp(arg, name) == 0 || (arg[0] == '-' && strcmp(arg + 1, name) == 0);
+    };
     PlatformType platformType(PlatformType::Cpu);
     unsigned gpuIdx = 999;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-vel") == 0 || strcmp(argv[i], "--vel") == 0) {
             reg.reset(new reg_f3d2<PrecisionType>(referenceImage->nt, floatingImage->nt));
             useVelocityField = true;
-        } else if (strcmp(argv[i], "-ssm") == 0 || strcmp(argv[i], "--ssm") == 0) {
-            if (i + 1 == argc) {
-                NR_ERROR("The -ssm option needs a filename");
+        } else if (isOption(argv[i], "-ssmfree")) {
+            isGridFree = true;
+            shapeModelOption = argv[i];
+        } else if (isOption(argv[i], "-ssm") || isOption(argv[i], "-ssmw") || isOption(argv[i], "-ssmtol") ||
+                   isOption(argv[i], "-ssmout")) {
+            const char *option = argv[i];
+            if (++i == argc) {
+                NR_ERROR("The " << option << " option needs a value");
                 return EXIT_FAILURE;
             }
-            const NiftiImage modelImage = reg_io_ReadImageFile(argv[++i]);
-            if (!modelImage) {
-                NR_ERROR("Error when reading the shape model: " << argv[i]);
-                return EXIT_FAILURE;
-            }
-            shapeModelReg = new reg_f3d_ssm(referenceImage->nt, floatingImage->nt, ShapeModel(modelImage));
-            reg.reset(shapeModelReg);
+            shapeModelOption = option;
+            if (isOption(option, "-ssm")) {
+                shapeModelImage = reg_io_ReadImageFile(argv[i]);
+                if (!shapeModelImage) {
+                    NR_ERROR("Error when reading the shape model: " << argv[i]);
+                    return EXIT_FAILURE;
+                }
+            } else if (isOption(option, "-ssmw")) {
+                shapeModelWeight = (PrecisionType)atof(argv[i]);
+            } else if (isOption(option, "-ssmtol")) {
+                shapeModelTolerance = (PrecisionType)atof(argv[i]);
+                isToleranceSet = true;
+            } else outputModeWeightsName = argv[i];
         } else if (strcmp(argv[i], "-platf") == 0 || strcmp(argv[i], "--platf") == 0) {
             PlatformType value{ atoi(argv[++i]) };
             if (value < PlatformType::Cpu || value > PlatformType::Cuda) {
@@ -302,8 +327,22 @@ int main(int argc, char **argv) {
             gpuIdx = unsigned(atoi(argv[++i]));
         }
     }
-    if (shapeModelReg && useVelocityField) {
-        NR_ERROR("The -ssm and -vel options can't be used together");
+    if (isToleranceSet && !isGridFree) {
+        NR_ERROR("The -ssmtol option is only used with -ssmfree");
+        return EXIT_FAILURE;
+    }
+    if (shapeModelImage) {
+        if (useVelocityField) {
+            NR_ERROR("The -ssm and -vel options can't be used together");
+            return EXIT_FAILURE;
+        }
+        shapeModelReg = new reg_f3d_ssm(referenceImage->nt, floatingImage->nt, ShapeModel(shapeModelImage));
+        reg.reset(shapeModelReg);
+        shapeModelReg->SetShapeModelWeight(shapeModelWeight);
+        if (isGridFree)
+            shapeModelReg->FreeLastLevel(shapeModelTolerance);
+    } else if (shapeModelOption) {
+        NR_ERROR("The " << shapeModelOption << " option is only used with -ssm");
         return EXIT_FAILURE;
     }
     if (!reg)
@@ -316,7 +355,6 @@ int main(int argc, char **argv) {
     // Create some pointers that could be used
     const char *outputWarpedImageName = "outputResult.nii";
     const char *outputCPPImageName = "outputCPP.nii";
-    const char *outputModeWeightsName = nullptr;
     bool useMeanLNCC = false;
     int refBinNumber = 0;
     int floBinNumber = 0;
@@ -328,7 +366,8 @@ int main(int argc, char **argv) {
             strcmp(argv[i], "-source") == 0 || strcmp(argv[i], "--flo") == 0 ||
             strcmp(argv[i], "-platf") == 0 || strcmp(argv[i], "--platf") == 0 ||
             strcmp(argv[i], "-gpuid") == 0 || strcmp(argv[i], "--gpuid") == 0 ||
-            strcmp(argv[i], "-ssm") == 0 || strcmp(argv[i], "--ssm") == 0) {
+            isOption(argv[i], "-ssm") || isOption(argv[i], "-ssmw") || isOption(argv[i], "-ssmtol") ||
+            isOption(argv[i], "-ssmout")) {
             // argument has already been parsed
             ++i;
         } else if (strcmp(argv[i], "-voff") == 0) {
@@ -366,12 +405,6 @@ int main(int argc, char **argv) {
             outputWarpedImageName = argv[++i];
         } else if (strcmp(argv[i], "-cpp") == 0 || (strcmp(argv[i], "--cpp") == 0)) {
             outputCPPImageName = argv[++i];
-        } else if (strcmp(argv[i], "-ssmout") == 0 || strcmp(argv[i], "--ssmout") == 0) {
-            if (i + 1 == argc) {
-                NR_ERROR("The -ssmout option needs a filename");
-                return EXIT_FAILURE;
-            }
-            outputModeWeightsName = argv[++i];
         } else if (strcmp(argv[i], "-maxit") == 0 || strcmp(argv[i], "--maxit") == 0) {
             reg->SetMaximalIterationNumber(atoi(argv[++i]));
         } else if (strcmp(argv[i], "-sx") == 0 || strcmp(argv[i], "--sx") == 0) {
@@ -647,15 +680,11 @@ int main(int argc, char **argv) {
                  strcmp(argv[i], "-Version") != 0 && strcmp(argv[i], "-V") != 0 &&
                  strcmp(argv[i], "-v") != 0 && strcmp(argv[i], "--v") != 0 &&
                  strcmp(argv[i], "-platf") != 0 && strcmp(argv[i], "--platf") != 0 &&
-                 strcmp(argv[i], "-vel") != 0) {
+                 strcmp(argv[i], "-vel") != 0 && !isOption(argv[i], "-ssmfree")) {
             NR_ERROR("\tUnknown parameter: " << argv[i]);
             PetitUsage(argv[0]);
             return EXIT_FAILURE;
         }
-    }
-    if (outputModeWeightsName && !shapeModelReg) {
-        NR_ERROR("The -ssmout option is only used with -ssm");
-        return EXIT_FAILURE;
     }
     if (useMeanLNCC)
         reg->SetLNCCKernelType(ConvKernelType::Gaussian);
