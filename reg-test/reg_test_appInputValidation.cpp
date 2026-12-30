@@ -1,4 +1,5 @@
 #include "reg_test_common.h"
+#include "ShapeModel.h"
 #include "_reg_ReadWriteImage.h"
 #include <catch2/catch_approx.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
@@ -23,6 +24,9 @@
  *
  *  The last case checks intensity handling that is only visible at the tool level: reg_average
  *  averaging real values of scaled inputs, and reg_tools arithmetic on integer and mixed datatypes.
+ *
+ *  reg_ssm is run on training grids to check that the tool builds and samples the same model as the
+ *  ShapeModel class.
  *
  *  reg_resample is also run on the CUDA platform, when the build has it: the tool reads only the
  *  reference header, so the CUDA content must cope with a reference without data, and the GPU
@@ -530,5 +534,146 @@ TEST_CASE("reg_transform -land applies an affine to landmarks outside the refere
             REQUIRE(std::abs(x - want[0]) < 1e-3f);
             REQUIRE(std::abs(y - want[1]) < 1e-3f);
         }
+    }
+}
+
+namespace {
+
+// Three grids that differ by random displacements, on disk and in memory
+struct TrainingGrids {
+    vector<NiftiImage> images;
+    vector<std::string> files;
+    TrainingGrids(const ScratchDir& scratch, const std::string& gridFile) {
+        std::mt19937 gen(0);
+        std::uniform_real_distribution<float> distr(-1.5f, 1.5f);
+        for (int n = 0; n < 3; ++n) {
+            NiftiImage grid = reg_io_ReadImageFile(gridFile.c_str());
+            float *gridPtr = static_cast<float*>(grid->data);
+            for (size_t i = 0; i < grid.nVoxels(); ++i)
+                gridPtr[i] += distr(gen);
+            files.push_back(scratch.File("train" + std::to_string(n) + ".nii"));
+            Write(grid, files.back());
+            images.push_back(std::move(grid));
+        }
+    }
+    vector<std::string> Arguments(const vector<std::string>& others) const {
+        vector<std::string> args{ "-train" };
+        args.insert(args.end(), files.begin(), files.end());
+        args.insert(args.end(), others.begin(), others.end());
+        return args;
+    }
+};
+
+} // namespace
+
+TEST_CASE("reg_ssm builds a model and generates grids from it", "[apps][ssm]") {
+    // The class is tested on its own: here the tool has to pass every option on to it, so its files are
+    // compared to what the class computes from the same inputs
+    const Inputs in;
+    const std::string modelFile = in.Out("model.nii.gz"), gridFile = in.Out("grid.nii");
+    for (const bool is3d : { false, true }) {
+        const std::string dimension = is3d ? "3D " : "2D ";
+        const TrainingGrids grids(in.scratch, is3d ? in.cpp3d : in.cpp2d);
+        const auto requireModel = [&](const vector<std::string>& options, const ShapeModel& expected) {
+            vector<std::string> args = grids.Arguments({ "-out", modelFile });
+            args.insert(args.end(), options.begin(), options.end());
+            RequireCompleted(Run(in.scratch, "reg_ssm", args), modelFile);
+            const ShapeModel model(reg_io_ReadImageFile(modelFile.c_str()));
+            REQUIRE(model.GetModeNumber() == expected.GetModeNumber());
+            REQUIRE(CompareImages(model.GetImage(), expected.GetImage()).max == 0);
+        };
+
+        SECTION(dimension + "default options and generation") {
+            const ShapeModel expected(grids.images);
+            requireModel({}, expected);
+
+            NiftiImage grid = expected.CreateGrid();
+            RequireCompleted(Run(in.scratch, "reg_ssm", { "-model", modelFile, "-out", gridFile }), gridFile);
+            REQUIRE(CompareImages(reg_io_ReadImageFile(gridFile.c_str()), grid).max == 0);
+            // Weights that are not given are zero
+            expected.UpdateGrid({ -1.5f, 0.f }, grid);
+            RequireCompleted(Run(in.scratch, "reg_ssm", { "-model", modelFile, "-w", "-1.5", "-out", gridFile }), gridFile);
+            REQUIRE(CompareImages(reg_io_ReadImageFile(gridFile.c_str()), grid).max == 0);
+            expected.UpdateGrid({ 0.5f, -2.f }, grid);
+            RequireCompleted(Run(in.scratch, "reg_ssm", { "-out", gridFile, "-w", "0.5", "-2", "-model", modelFile, "-omp", "1" }), gridFile);
+            REQUIRE(CompareImages(reg_io_ReadImageFile(gridFile.c_str()), grid).max == 0);
+        }
+        SECTION(dimension + "training options") {
+            requireModel({ "-pose", "none" }, ShapeModel(grids.images, ShapeModel::Pose::None));
+            requireModel({ "-pose", "affine", "-modes", "1" }, ShapeModel(grids.images, ShapeModel::Pose::Affine, {}, 1));
+            // The mask of the other inputs covers the image, so one voxel is masked here
+            NiftiImage mask = reg_io_ReadImageFile((is3d ? in.ref3d : in.ref2d).c_str());
+            std::fill_n(static_cast<float*>(mask->data), mask.nVoxels(), 0.f);
+            static_cast<float*>(mask->data)[0] = 1.f;
+            const std::string maskFile = in.Out("mask.nii");
+            Write(mask, maskFile);
+            requireModel({ "-rmask", maskFile, "-pose", "rigid" }, ShapeModel(grids.images, ShapeModel::Pose::Rigid, mask));
+        }
+    }
+}
+
+TEST_CASE("reg_ssm models the grids that reg_f3d generates", "[apps][ssm]") {
+    const Inputs in;
+    for (const bool is3d : { false, true }) {
+        SECTION(is3d ? "3D" : "2D") {
+            const std::string ref = is3d ? in.ref3d : in.ref2d;
+            vector<std::string> args{ "-train" };
+            for (int n = 0; n < 3; ++n) {
+                NiftiImage floating = MakeImage(is3d ? vector<NiftiImage::dim_t>{ 12, 12, 12 } : vector<NiftiImage::dim_t>{ 16, 16 }, 0.7f * (n + 1));
+                const std::string id = std::to_string(n), flo = in.Out("flo" + id + ".nii"), cpp = in.Out("cpp" + id + ".nii");
+                Write(floating, flo);
+                RequireCompleted(Run(in.scratch, "reg_f3d", { "-ref", ref, "-flo", flo, "-cpp", cpp, "-res", in.Out("res.nii"),
+                                                              "-ln", "1", "-maxit", "10", "-voff" }), cpp);
+                args.push_back(cpp);
+            }
+            const std::string model = in.Out("model.nii"), mean = in.Out("mean.nii"), warped = in.Out("warped.nii");
+            args.insert(args.end(), { "-pose", "none", "-out", model });
+            RequireCompleted(Run(in.scratch, "reg_ssm", args), model);
+            RequireCompleted(Run(in.scratch, "reg_ssm", { "-model", model, "-out", mean }), mean);
+            RequireCompleted(Run(in.scratch, "reg_resample", { "-ref", ref, "-flo", ref, "-trans", mean, "-res", warped, "-voff" }), warped);
+            RequireChanged(reg_io_ReadImageFile(ref.c_str()), reg_io_ReadImageFile(warped.c_str()), "The warped image");
+        }
+    }
+}
+
+TEST_CASE("reg_ssm refuses invalid inputs", "[apps][validation][ssm]") {
+    const Inputs in;
+    const std::string out = in.Out("out.nii"), missing = in.Out("missing.nii");
+    const TrainingGrids grids(in.scratch, in.cpp3d);
+    const auto requireRejected = [&](const vector<std::string>& args, const std::string& diagnosis) {
+        RequireRejected(Run(in.scratch, "reg_ssm", args), diagnosis);
+        REQUIRE_FALSE(std::filesystem::exists(out));
+    };
+
+    SECTION("Command line") {
+        requireRejected({ "-out", out }, "Either training grids (-train) or a model (-model)");
+        requireRejected(grids.Arguments({ "-model", in.cpp3d, "-out", out }), "Either training grids (-train) or a model (-model)");
+        requireRejected(grids.Arguments({}), "The output (-out) has to be defined");
+        requireRejected(grids.Arguments({ "-out" }), "The -out option needs a value");
+        requireRejected(grids.Arguments({ "-out", out, "-w", "1" }), "The -w option is only used with -model");
+        requireRejected({ "-model", in.cpp3d, "-out", out, "-modes", "1" }, "The -modes option is only used with -train");
+        requireRejected({ "-model", in.cpp3d, "-out", out, "-w", "one" }, "The -w option needs at least one number");
+        requireRejected(grids.Arguments({ "-out", out, "-modes", "-1" }), "The -modes option needs a positive integer");
+        requireRejected({ "-model", in.cpp3d, "-out", out, "-w", "nan" }, "The -w option needs at least one number");
+        requireRejected({ "-model", in.cpp3d, "-out", out, "-w", "1", "1e100" }, "Unknown parameter: 1e100");
+        for (const auto& number : { "1.5", "1.00000001", "2147483648" })
+            requireRejected(grids.Arguments({ "-out", out, "-modes", number }), "The -modes option needs a positive integer");
+        requireRejected(grids.Arguments({ "-out", out, "-pose", "similarity" }), "rigid, affine or none");
+        requireRejected(grids.Arguments({ "-out", out, "-unknown" }), "Unknown parameter: -unknown");
+    }
+    SECTION("Files") {
+        requireRejected(grids.Arguments({ "-out", out, "-rmask", missing }), "Error when reading the image: " + missing);
+        const std::string empty = in.Out("empty.nii");
+        { std::ofstream file(empty); }
+        requireRejected({ "-train", grids.files[0], empty, "-out", out }, "Error when reading the image: " + empty);
+        requireRejected({ "-train", grids.files[0], in.cpp2d, "-out", out }, "Training grid 2 and training grid 1 have different geometries");
+        requireRejected({ "-train", grids.files[0], in.def3d, "-out", out }, "Training grid 2 is not a cubic B-spline control point grid");
+        requireRejected(grids.Arguments({ "-out", out, "-rmask", in.mask2d }), kMismatch);
+        requireRejected({ "-model", in.cpp3d, "-out", out }, "is not a shape model");
+    }
+    SECTION("More weights than modes") {
+        const std::string model = in.Out("model.nii");
+        RequireCompleted(Run(in.scratch, "reg_ssm", grids.Arguments({ "-out", model })), model);
+        requireRejected({ "-model", model, "-out", out, "-w", "1", "1", "1" }, "More weights than the 2 mode(s) of the model");
     }
 }

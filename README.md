@@ -54,6 +54,12 @@ A third program, called reg resample, is been embedded in the package. It
 uses the output of reg aladin and reg f3d to apply transformation, generate
 deformation ﬁelds or Jacobian map images for example.
 
+A set of control point grids that register one reference image to several training
+images can be summarised by a statistical shape model, following the statistical
+deformation models of Rueckert et al.[5]. It holds the mean grid and the main modes
+of variation, from which new grids are generated.
+reg ssm is the command to build a model and to generate a grid from it.
+
 The code has been implemented for CPU and GPU architecture. The former
 code is based on the C/C++ language, whereas the later is based on CUDA
 (http://www.nvidia.com).
@@ -81,3 +87,7 @@ Imaging, 18(8), 712–721. doi:10.1109/42.796284
 [4] Modat, et al. (2010). Fast free-form deformation using graphics processing
 units. Computer Methods And Programs In Biomedicine,98(3), 278–284.
 doi:10.1016/j.cmpb.2009.09.002
+
+[5] Rueckert, et al. (2003). Automatic construction of 3-D statistical
+deformation models of the brain using nonrigid registration. IEEE Transactions
+on Medical Imaging, 22(8), 1014–1025. doi:10.1109/TMI.2003.815865
