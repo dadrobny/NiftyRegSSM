@@ -125,6 +125,7 @@ set(EXEC_LIST reg_test_lncc ${EXEC_LIST})
 set(EXEC_LIST reg_test_nmi ${EXEC_LIST})
 set(EXEC_LIST reg_test_nmi_gradient ${EXEC_LIST})
 set(EXEC_LIST reg_test_normaliseGradient ${EXEC_LIST})
+set(EXEC_LIST reg_test_shapeModel ${EXEC_LIST})
 set(EXEC_LIST reg_test_splineBasis ${EXEC_LIST})
 set(EXEC_LIST reg_test_voxelCentricToNodeCentric ${EXEC_LIST})
 # The CUDA tests reference the concrete Cuda* classes directly, so they need the
