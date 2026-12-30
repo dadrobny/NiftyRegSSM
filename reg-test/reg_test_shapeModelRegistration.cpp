@@ -1,0 +1,327 @@
+// OpenCL is not supported for this test
+#undef USE_OPENCL
+
+#include "_reg_f3d_ssm.h"
+#include "reg_test_common.h"
+#include <catch2/matchers/catch_matchers_string.hpp>
+
+/*
+    The registration constrained to a shape model, on images whose transformation is known.
+
+    The floating image samples an analytic intensity, moved by a pose. The reference image samples the same
+    intensity through the model at known weights. Pose and weights therefore align the images exactly, apart from
+    the linear interpolation of the floating image.
+
+      - GRADIENT: the gradient of the weights is compared to central differences of the objective function. The
+        bending and linear energies are smooth functions of the grid with exact gradients. The gradient of the
+        SSD is approximate, as it interpolates the gradient of the floating image, so it has to be within 10%.
+        The NMI of such small images is too irregular for finite differences; the recovery in 2D relies on it.
+      - STEP: a unit step moves the furthest control point by 1 mm, which the stopping criterion relies on.
+      - RECOVERY: the known weights are found from zero weights, over two levels, and the output grid is the one
+        that the posed model generates from the output weights.
+      - VALIDATION: what would leave the model, or read outside its grid, is refused.
+
+    The mask leaves out the border, where voxels enter and leave the floating image.
+*/
+
+using Catch::Matchers::ContainsSubstring;
+
+namespace {
+
+const vector<float> kWeights{1.2f, -0.8f};
+
+struct Problem {
+    std::string name;
+    NiftiImage reference;
+    NiftiImage floating;
+    NiftiImage mask;
+    NiftiImage modelImage;
+    mat44 pose;
+};
+
+double Intensity(const float *point) {
+    return 100 + 40 * cos(0.21 * point[0] + 0.4) * cos(0.17 * point[1] + 1.1) * cos(0.19 * point[2] + 0.7) +
+           25 * cos(0.11 * point[0] - 0.07 * point[1] + 0.13 * point[2] + 2);
+}
+
+// Set every voxel from its index along each axis
+template<class Function>
+void Fill(NiftiImage& image, Function&& function) {
+    auto ptr = image.data();
+    size_t i = 0;
+    for (int z = 0; z < image->nz; ++z)
+        for (int y = 0; y < image->ny; ++y)
+            for (int x = 0; x < image->nx; ++x, ++i)
+                ptr[i] = function(x, y, z);
+}
+
+// Two smooth displacement fields with components of up to 2.5 and 1.5 mm
+NiftiImage MakeModelImage(const NiftiImage& identityGrid) {
+    vector<NiftiImage> grids;
+    const size_t nodeNumber = identityGrid.nVoxelsPerVolume();
+    for (const auto& [score1, score2]: {std::pair{1., 1.}, {-1., 1.}, {1., -1.}, {-1., -1.}}) {
+        NiftiImage grid(identityGrid);
+        float *gridPtr = static_cast<float *>(grid->data);
+        size_t i = 0;
+        for (int z = 0; z < grid->nz; ++z)
+            for (int y = 0; y < grid->ny; ++y)
+                for (int x = 0; x < grid->nx; ++x, ++i)
+                    for (int d = 0; d < grid->nu; ++d)
+                        gridPtr[d * nodeNumber + i] +=
+                            static_cast<float>(score1 * 2.5 * cos(0.35 * x + 0.8 * d) * cos(0.3 * y + 0.2 * z) +
+                                               score2 * 1.5 * sin(0.45 * y - 0.9 * d + 0.3 * x - 0.35 * z));
+        grids.push_back(std::move(grid));
+    }
+    const ShapeModel model(grids, ShapeModel::Pose::None);
+    REQUIRE(model.GetModeNumber() == kWeights.size());
+    return model.GetImage();
+}
+
+Problem MakeProblem(const bool is3d, const bool anisotropic) {
+    // The pyramid only downsamples the axes of the 2D image, which keeps the 3D one small
+    using Dims = vector<NiftiImage::dim_t>;
+    NiftiImage reference(is3d ? Dims{32, 24, 24} : Dims{64, 64}, NIFTI_TYPE_FLOAT32);
+    if (anisotropic)
+        setAnisotropicSform(reference);
+    else
+        setIdentitySform(reference);
+    // The pyramid is resampled through the qform
+    reference->qform_code = 1;
+    reference->qto_xyz = reference->sto_xyz;
+    reference->qto_ijk = reference->sto_ijk;
+    nifti_mat44_to_quatern(reference->qto_xyz, &reference->quatern_b, &reference->quatern_c, &reference->quatern_d,
+                           &reference->qoffset_x, &reference->qoffset_y, &reference->qoffset_z, nullptr, nullptr,
+                           nullptr, &reference->qfac);
+
+    NiftiImage grid = CreateControlPointGrid(reference, kProductionGridSpacing);
+    const NiftiImage modelImage = MakeModelImage(grid);
+    ShapeModel(modelImage).UpdateGrid(kWeights, grid);
+    NiftiImage field = CreateDeformationField(reference);
+    reg_spline_getDeformationField(grid, field, nullptr, false, true);
+    const float *fieldPtr = static_cast<float *>(field->data);
+    const size_t voxelNumber = reference.nVoxels();
+    Fill(reference, [&, i = size_t(0)](int, int, int) mutable {
+        float point[3]{};
+        for (int d = 0; d < field->nu; ++d)
+            point[d] = fieldPtr[d * voxelNumber + i];
+        ++i;
+        return Intensity(point);
+    });
+
+    const mat44 pose = makeRotationScalingAffine(is3d, 0.05f, {1.5f, -1.f, 0.8f});
+    NiftiImage floating(reference);
+    const mat44 voxelToIntensity = nifti_mat44_inverse(pose) * floating->sto_xyz;
+    Fill(floating, [&](int x, int y, int z) {
+        const float voxel[3]{static_cast<float>(x), static_cast<float>(y), static_cast<float>(z)};
+        float point[3];
+        Mat44Mul(voxelToIntensity, voxel, point);
+        return Intensity(point);
+    });
+
+    NiftiImage mask(reference);
+    Fill(mask, [&](int x, int y, int z) {
+        const auto isInside = [](const int i, const int size) { return i >= 6 && i < size - 6; };
+        return isInside(x, mask->nx) && isInside(y, mask->ny) && (!is3d || isInside(z, mask->nz)) ? 1 : 0;
+    });
+    return {(is3d ? "3D"s : "2D"s) + (anisotropic ? " anisotropic" : " identity"),
+            std::move(reference),
+            std::move(floating),
+            std::move(mask),
+            modelImage,
+            pose};
+}
+
+vector<Problem> MakeProblems() {
+    vector<Problem> problems;
+    for (const bool is3d: {false, true})
+        for (const bool anisotropic: {false, true})
+            problems.push_back(MakeProblem(is3d, anisotropic));
+    return problems;
+}
+
+class Registration: public reg_f3d_ssm {
+  public:
+    explicit Registration(const Problem& problem, const PlatformType platformType = PlatformType::Cpu):
+        reg_f3d_ssm(1, 1, ShapeModel(problem.modelImage)) {
+        SetReferenceImage(problem.reference);
+        SetFloatingImage(problem.floating);
+        SetReferenceMask(problem.mask);
+        SetAffineTransformation(problem.pose);
+        SetPlatformType(platformType);
+        DoNotPrintOutInformation();
+        SetLevelNumber(2);
+    }
+
+    void StartFinestLevel() {
+        Initialise();
+        InitCurrentLevel(1);
+        InitialiseSimilarity();
+        SetOptimiser();
+    }
+    double GetValue(const vector<float>& weights) {
+        modeWeights = weights;
+        return GetObjectiveFunctionValue();
+    }
+    vector<float> GetGradient(const vector<float>& weights) {
+        modeWeights = weights;
+        GetObjectiveFunctionGradient();
+        return modeWeightGradient;
+    }
+    vector<float> GetNormalisedGradient(const vector<float>& weights) {
+        GetGradient(weights);
+        NormaliseGradient();
+        return modeWeightGradient;
+    }
+};
+
+// The gradient is the opposite of the derivative of the objective function, as for the control points
+void RequireGradient(Registration& reg, const double tolerance) {
+    const vector<float> weights{0.3f, 0.2f};
+    const float step = 0.05f;
+    const vector<float> gradient = reg.GetGradient(weights);
+    for (size_t k = 0; k < weights.size(); ++k) {
+        vector<float> plus(weights), minus(weights);
+        plus[k] += step;
+        minus[k] -= step;
+        const double expected = (reg.GetValue(minus) - reg.GetValue(plus)) / (2 * step);
+        INFO("mode " << k << ": " << gradient[k] << " instead of " << expected);
+        REQUIRE(std::abs(expected) > 1e-4);
+        REQUIRE(std::abs(gradient[k] - expected) < tolerance * std::abs(expected));
+    }
+}
+
+} // namespace
+
+TEST_CASE("Shape model registration computes the gradient of the weights", "[unit]") {
+    for (const Problem& problem: MakeProblems()) {
+        for (const auto& platformType: PlatformTypes) {
+            const std::string name = problem.name + " platform " + std::to_string(int(platformType));
+            DYNAMIC_SECTION(name << " penalty terms") {
+                Registration reg(problem, platformType);
+                reg.SetBendingEnergyWeight(0.3f);
+                reg.SetLinearEnergyWeight(0.7f);
+                reg.StartFinestLevel();
+                RequireGradient(reg, 0.01);
+            }
+            DYNAMIC_SECTION(name << " SSD") {
+                Registration reg(problem, platformType);
+                reg.UseSSD(0, true);
+                reg.StartFinestLevel();
+                RequireGradient(reg, 0.1);
+            }
+            DYNAMIC_SECTION(name << " SSD, approximated gradient") {
+                Registration reg(problem, platformType);
+                reg.UseSSD(0, true);
+                reg.UseApproximatedGradient();
+                reg.StartFinestLevel();
+                RequireGradient(reg, 0.05);
+            }
+        }
+    }
+}
+
+TEST_CASE("Shape model registration takes steps in millimetres", "[unit]") {
+    for (const Problem& problem: MakeProblems()) {
+        DYNAMIC_SECTION(problem.name) {
+            Registration reg(problem);
+            reg.StartFinestLevel();
+            const vector<float> step = reg.GetNormalisedGradient({0.3f, 0.2f});
+
+            ShapeModel model(problem.modelImage);
+            model.ApplyPose(problem.pose);
+            const NiftiImage mean = model.CreateGrid();
+            NiftiImage moved(mean);
+            model.UpdateGrid(step, moved);
+            const auto meanPtr = mean.data();
+            const auto movedPtr = moved.data();
+            const size_t nodeNumber = mean.nVoxelsPerVolume();
+            double maxLength = 0;
+            for (size_t i = 0; i < nodeNumber; ++i) {
+                double squaredLength = 0;
+                for (int d = 0; d < mean->nu; ++d) {
+                    const size_t index = d * nodeNumber + i;
+                    squaredLength += Square(static_cast<double>(movedPtr[index]) - static_cast<double>(meanPtr[index]));
+                }
+                maxLength = std::max(maxLength, sqrt(squaredLength));
+            }
+            REQUIRE(std::abs(maxLength - 1) < 1e-3);
+        }
+    }
+}
+
+TEST_CASE("Shape model registration recovers known weights", "[unit]") {
+    for (const Problem& problem: MakeProblems()) {
+        for (const auto& platformType: PlatformTypes) {
+            for (const bool useConjugateGradient: {true, false}) {
+                DYNAMIC_SECTION(problem.name << " platform " << int(platformType)
+                                             << (useConjugateGradient ? " conjugate gradient" : " gradient ascent")) {
+                    Registration reg(problem, platformType);
+                    // The penalty terms would move the optimum away from the known weights
+                    reg.SetBendingEnergyWeight(0);
+                    reg.SetLinearEnergyWeight(0);
+                    // The default NMI is slow to optimise in 3D in a Debug build
+                    if (problem.reference->nz > 1)
+                        reg.UseSSD(0, true);
+                    if (!useConjugateGradient)
+                        reg.DoNotUseConjugateGradient();
+                    reg.Run();
+
+                    const vector<float>& weights = reg.GetModeWeights();
+                    for (size_t k = 0; k < kWeights.size(); ++k) {
+                        INFO("mode " << k << ": " << weights[k] << " instead of " << kWeights[k]);
+                        // Less than 0.2 mm for the largest mode: the interpolation shifts the optimum slightly
+                        REQUIRE(std::abs(weights[k] - kWeights[k]) < 0.08f);
+                    }
+
+                    ShapeModel model(problem.modelImage);
+                    model.ApplyPose(problem.pose);
+                    NiftiImage expected = model.CreateGrid();
+                    model.UpdateGrid(weights, expected);
+                    REQUIRE(CompareImages(reg.GetControlPointPositionImage(), expected).max == 0);
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("Shape model registration refuses what does not fit the model", "[validation]") {
+    const Problem problem = MakeProblem(true, false);
+    Registration reg(problem);
+    const auto requireRejected = [&](const std::string& diagnosis) {
+        REQUIRE_THROWS_WITH(reg.Run(), ContainsSubstring(diagnosis));
+    };
+
+    SECTION("Input control point grid") {
+        reg.SetControlPointGridImage(ShapeModel(problem.modelImage).CreateGrid());
+        requireRejected("input control point grid");
+    }
+    SECTION("Jacobian penalty term") {
+        reg.SetJacobianLogWeight(0.1f);
+        requireRejected("Jacobian penalty term");
+    }
+    SECTION("Optimisation along some axes") {
+        reg.NoOptimisationAlongY();
+        requireRejected("restricted to some axes");
+    }
+    SECTION("Images of the other dimensionality") {
+        const Problem problem2d = MakeProblem(false, false);
+        reg.SetReferenceImage(problem2d.reference);
+        reg.SetFloatingImage(problem2d.floating);
+        reg.SetReferenceMask(problem2d.mask);
+        requireRejected("shape model");
+    }
+    SECTION("Reference image in another space") {
+        NiftiImage reference(problem.reference);
+        SECTION("Origin") { reference->sto_xyz.m[1][3] += 1; }
+        SECTION("Orientation") { reference->sto_xyz.m[0][1] = 0.1f; }
+        reg.SetReferenceImage(reference);
+        requireRejected("does not match the space of the reference image");
+    }
+    SECTION("Reference image larger than the grid") {
+        NiftiImage reference({32, 24, 30}, NIFTI_TYPE_FLOAT32);
+        setIdentitySform(reference);
+        reg.SetReferenceImage(reference);
+        reg.SetReferenceMask({});
+        requireRejected("does not match the space of the reference image");
+    }
+}

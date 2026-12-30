@@ -216,6 +216,7 @@ set(_reg_f3d_files
   _reg_base.cpp
   _reg_f3d.cpp
   _reg_f3d2.cpp
+  _reg_f3d_ssm.cpp
 )
 set(_reg_f3d_libraries
   _reg_blockMatching

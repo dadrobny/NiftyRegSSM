@@ -1,6 +1,7 @@
 #include "reg_test_common.h"
 #include "ShapeModel.h"
 #include "_reg_ReadWriteImage.h"
+#include "_reg_ReadWriteMatrix.h"
 #include <catch2/catch_approx.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 #include <chrono>
@@ -26,7 +27,7 @@
  *  averaging real values of scaled inputs, and reg_tools arithmetic on integer and mixed datatypes.
  *
  *  reg_ssm is run on training grids to check that the tool builds and samples the same model as the
- *  ShapeModel class.
+ *  ShapeModel class, and reg_f3d is run with a model to check its options and its weight file.
  *
  *  reg_resample is also run on the CUDA platform, when the build has it: the tool reads only the
  *  reference header, so the CUDA content must cope with a reference without data, and the GPU
@@ -676,4 +677,58 @@ TEST_CASE("reg_ssm refuses invalid inputs", "[apps][validation][ssm]") {
         RequireCompleted(Run(in.scratch, "reg_ssm", grids.Arguments({ "-out", model })), model);
         requireRejected({ "-model", model, "-out", out, "-w", "1", "1", "1" }, "More weights than the 2 mode(s) of the model");
     }
+}
+
+TEST_CASE("reg_f3d optimises the mode weights of a shape model", "[apps][ssm]") {
+    // The class is tested on its own: here the outputs have to agree with each other and with the model
+    const Inputs in;
+    const std::string modelFile = in.Out("model.nii"), weightFile = in.Out("weights.txt");
+    const std::string cpp = in.Out("cpp.nii"), res = in.Out("res.nii");
+    std::string affine = in.Out("affine.txt");
+    for (const bool is3d : { false, true }) {
+        SECTION(is3d ? "3D" : "2D") {
+            const TrainingGrids grids(in.scratch, is3d ? in.cpp3d : in.cpp2d);
+            RequireCompleted(Run(in.scratch, "reg_ssm", grids.Arguments({ "-out", modelFile })), modelFile);
+            const mat44 pose = makeRotationScalingAffine(is3d, 0.02f, { 0.5f, -0.3f, 0.2f });
+            reg_tool_WriteAffineFile(&pose, affine.c_str());
+            const RunResult result = Run(in.scratch, "reg_f3d",
+                                         { "-ref", is3d ? in.ref3d : in.ref2d, "-flo", is3d ? in.flo3d : in.flo2d,
+                                           "-ssm", modelFile, "-ssmout", weightFile, "-aff", affine, "-ln", "1",
+                                           "-maxit", "10", "-cpp", cpp, "-res", res });
+            RequireCompleted(result, cpp);
+            REQUIRE_THAT(result.output, ContainsSubstring("a reference mask that excludes the border is recommended"));
+
+            std::ifstream file(weightFile);
+            vector<float> weights;
+            for (float weight; file >> weight;)
+                weights.push_back(weight);
+            ShapeModel model(reg_io_ReadImageFile(modelFile.c_str()));
+            REQUIRE(weights.size() == model.GetModeNumber());
+            REQUIRE(std::any_of(weights.begin(), weights.end(), [](const float weight) { return weight != 0; }));
+            mat44 writtenPose;
+            reg_tool_ReadAffineFile(&writtenPose, affine.data());
+            model.ApplyPose(writtenPose);
+            NiftiImage grid = model.CreateGrid();
+            model.UpdateGrid(weights, grid);
+            // The weights are written with 6 significant digits
+            REQUIRE(CompareImages(reg_io_ReadImageFile(cpp.c_str()), grid).max < 1e-4);
+        }
+    }
+}
+
+TEST_CASE("reg_f3d refuses invalid shape model options", "[apps][validation][ssm]") {
+    const Inputs in;
+    const std::string cpp = in.Out("cpp.nii"), model = in.Out("model.nii"), missing = in.Out("missing.nii");
+    const TrainingGrids grids(in.scratch, in.cpp3d);
+    RequireCompleted(Run(in.scratch, "reg_ssm", grids.Arguments({ "-out", model })), model);
+    const auto requireRejected = [&](const vector<std::string>& options, const std::string& diagnosis) {
+        vector<std::string> args{ "-ref", in.ref3d, "-flo", in.flo3d, "-cpp", cpp, "-res", in.Out("res.nii") };
+        args.insert(args.end(), options.begin(), options.end());
+        RequireRejected(Run(in.scratch, "reg_f3d", args), diagnosis);
+        REQUIRE_FALSE(std::filesystem::exists(cpp));
+    };
+    requireRejected({ "-ssm", missing }, "Error when reading the shape model: " + missing);
+    requireRejected({ "-ssm", model, "-vel" }, "The -ssm and -vel options can't be used together");
+    requireRejected({ "-vel", "-ssm", model }, "The -ssm and -vel options can't be used together");
+    requireRejected({ "-ssmout", in.Out("weights.txt") }, "The -ssmout option is only used with -ssm");
 }

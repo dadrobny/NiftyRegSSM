@@ -16,8 +16,10 @@
 #include "_reg_ReadWriteImage.h"
 #include "_reg_ReadWriteMatrix.h"
 #include "_reg_f3d2.h"
+#include "_reg_f3d_ssm.h"
 #include "reg_f3d.h"
 #include <float.h>
+#include <fstream>
 // #include <libgen.h> //DOES NOT WORK ON WINDOWS !
 
 #ifdef _WIN32
@@ -74,6 +76,12 @@ void Usage(char *exec) {
     NR_INFO("\t-sx <float>\t\tFinal grid spacing along the x axis in mm (in voxel if negative value) [5 voxels]");
     NR_INFO("\t-sy <float>\t\tFinal grid spacing along the y axis in mm (in voxel if negative value) [sx value]");
     NR_INFO("\t-sz <float>\t\tFinal grid spacing along the z axis in mm (in voxel if negative value) [sx value]");
+    NR_INFO("");
+    NR_INFO("*** Shape model options:");
+    NR_INFO("\t-ssm <filename>\t\tFilename of a shape model from reg_ssm. The weights of its modes are optimised");
+    NR_INFO("\t\t\t\tinstead of the control points, whose spacing is defined by the model.");
+    NR_INFO("\t\t\t\tThe -aff transformation is the pose of the model. -rmask is recommended");
+    NR_INFO("\t-ssmout <filename>\tFilename of the output mode weights, in standard deviations [none]");
     NR_INFO("");
     NR_INFO("*** Regularisation options:");
     NR_INFO("\t-be <float>\t\tWeight of the bending energy (second derivative of the transformation) penalty term [0.001]");
@@ -254,12 +262,21 @@ int main(int argc, char **argv) {
     // Check the type of registration object to create
     unique_ptr<reg_f3d<PrecisionType>> reg;
     bool useVelocityField = false;
+    reg_f3d_ssm *shapeModelReg = nullptr;
     PlatformType platformType(PlatformType::Cpu);
     unsigned gpuIdx = 999;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-vel") == 0 || strcmp(argv[i], "--vel") == 0) {
             reg.reset(new reg_f3d2<PrecisionType>(referenceImage->nt, floatingImage->nt));
             useVelocityField = true;
+        } else if (strcmp(argv[i], "-ssm") == 0 || strcmp(argv[i], "--ssm") == 0) {
+            const NiftiImage modelImage = reg_io_ReadImageFile(argv[++i]);
+            if (!modelImage) {
+                NR_ERROR("Error when reading the shape model: " << argv[i]);
+                return EXIT_FAILURE;
+            }
+            shapeModelReg = new reg_f3d_ssm(referenceImage->nt, floatingImage->nt, ShapeModel(modelImage));
+            reg.reset(shapeModelReg);
         } else if (strcmp(argv[i], "-platf") == 0 || strcmp(argv[i], "--platf") == 0) {
             PlatformType value{ atoi(argv[++i]) };
             if (value < PlatformType::Cpu || value > PlatformType::Cuda) {
@@ -281,6 +298,10 @@ int main(int argc, char **argv) {
             gpuIdx = unsigned(atoi(argv[++i]));
         }
     }
+    if (shapeModelReg && useVelocityField) {
+        NR_ERROR("The -ssm and -vel options can't be used together");
+        return EXIT_FAILURE;
+    }
     if (!reg)
         reg.reset(new reg_f3d<PrecisionType>(referenceImage->nt, floatingImage->nt));
     reg->SetReferenceImage(referenceImage);
@@ -291,6 +312,7 @@ int main(int argc, char **argv) {
     // Create some pointers that could be used
     const char *outputWarpedImageName = "outputResult.nii";
     const char *outputCPPImageName = "outputCPP.nii";
+    const char *outputModeWeightsName = nullptr;
     bool useMeanLNCC = false;
     int refBinNumber = 0;
     int floBinNumber = 0;
@@ -301,7 +323,8 @@ int main(int argc, char **argv) {
             strcmp(argv[i], "--ref") == 0 || strcmp(argv[i], "-flo") == 0 ||
             strcmp(argv[i], "-source") == 0 || strcmp(argv[i], "--flo") == 0 ||
             strcmp(argv[i], "-platf") == 0 || strcmp(argv[i], "--platf") == 0 ||
-            strcmp(argv[i], "-gpuid") == 0 || strcmp(argv[i], "--gpuid") == 0) {
+            strcmp(argv[i], "-gpuid") == 0 || strcmp(argv[i], "--gpuid") == 0 ||
+            strcmp(argv[i], "-ssm") == 0 || strcmp(argv[i], "--ssm") == 0) {
             // argument has already been parsed
             ++i;
         } else if (strcmp(argv[i], "-voff") == 0) {
@@ -339,6 +362,8 @@ int main(int argc, char **argv) {
             outputWarpedImageName = argv[++i];
         } else if (strcmp(argv[i], "-cpp") == 0 || (strcmp(argv[i], "--cpp") == 0)) {
             outputCPPImageName = argv[++i];
+        } else if (strcmp(argv[i], "-ssmout") == 0 || strcmp(argv[i], "--ssmout") == 0) {
+            outputModeWeightsName = argv[++i];
         } else if (strcmp(argv[i], "-maxit") == 0 || strcmp(argv[i], "--maxit") == 0) {
             reg->SetMaximalIterationNumber(atoi(argv[++i]));
         } else if (strcmp(argv[i], "-sx") == 0 || strcmp(argv[i], "--sx") == 0) {
@@ -620,6 +645,10 @@ int main(int argc, char **argv) {
             return EXIT_FAILURE;
         }
     }
+    if (outputModeWeightsName && !shapeModelReg) {
+        NR_ERROR("The -ssmout option is only used with -ssm");
+        return EXIT_FAILURE;
+    }
     if (useMeanLNCC)
         reg->SetLNCCKernelType(ConvKernelType::Gaussian);
 
@@ -645,6 +674,18 @@ int main(int argc, char **argv) {
     if (strcmp("NiftyReg F3D2", reg->GetExecutableName()) == 0)
         strcpy(outputControlPointGridImage->descrip, "Velocity field grid from NiftyReg (reg_f3d2)");
     reg_io_WriteImageFile(outputControlPointGridImage, outputCPPImageName);
+
+    // Save the mode weights
+    if (outputModeWeightsName) {
+        std::ofstream file(outputModeWeightsName);
+        for (const float weight: shapeModelReg->GetModeWeights())
+            file << weight << "\n";
+        file.close();
+        if (!file) {
+            NR_ERROR("Error when writing the mode weights: " << outputModeWeightsName);
+            return EXIT_FAILURE;
+        }
+    }
 
     // Save the backward control point image
     if (reg->GetSymmetricStatus()) {
