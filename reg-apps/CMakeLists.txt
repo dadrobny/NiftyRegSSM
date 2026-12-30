@@ -47,6 +47,9 @@ add_executable(reg_aladin reg_aladin.cpp)
 target_link_libraries(reg_aladin _reg_aladin)
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/reg_aladin.h.in ${CMAKE_CURRENT_BINARY_DIR}/reg_aladin.h @ONLY)
 #-----------------------------------------------------------------------------
+add_executable(reg_ssm reg_ssm.cpp)
+target_link_libraries(reg_ssm _reg_compute _reg_tools _reg_ReadWriteImage)
+#-----------------------------------------------------------------------------
 # Standalone CPU-vs-CUDA benchmark (own main; CUDA-only). Independent of the test infrastructure,
 # so it builds whenever USE_CUDA is on, regardless of BUILD_TESTING. Not installed (dev tool).
 # Skipped in plugin mode: it links CUDA directly, which the plugin build's host targets never do.
@@ -64,6 +67,7 @@ set(MODULE_LIST
   reg_jacobian
   reg_aladin
   reg_f3d
+  reg_ssm
 )
 #-----------------------------------------------------------------------------
 if(USE_CUDA OR USE_OPENCL)
