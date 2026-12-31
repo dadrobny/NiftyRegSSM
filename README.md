@@ -86,6 +86,7 @@ reg_f3d -ref reference.nii -flo train1.nii -aff train1.txt -cpp train1_cpp.nii
 
 2. Build the model. The mask selects the structure of interest in the reference image.
 The rigid pose of each grid is removed, so that differences in size are part of the model.
+The registration time grows with the number of modes, which -modes limits.
 ```
 reg_ssm -train train1_cpp.nii train2_cpp.nii train3_cpp.nii -rmask mask.nii -out model.nii
 ```
