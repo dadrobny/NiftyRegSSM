@@ -83,8 +83,8 @@ void Usage(char *exec) {
     NR_INFO("\t\t\t\tThe -aff transformation is the pose of the model. -rmask is recommended");
     NR_INFO("\t-ssmfree\t\tTo optimise the control points at the last level, starting from the constrained result,");
     NR_INFO("\t\t\t\twith a penalty on their distance to the model");
-    NR_INFO("\t-ssmw <float>\t\tWeight of the shape model penalty term, which also limits the mode weights [0.001]");
-    NR_INFO("\t-ssmtol <float>\t\tTypical distance in mm accepted between the control points and the model, with -ssmfree [0.3]");
+    NR_INFO("\t-ssmw <float>\t\tWeight of the shape model penalty term, which also limits the mode weights [0.03]");
+    NR_INFO("\t-ssmtol <float>\t\tTypical distance in mm accepted between the control points and the model, with -ssmfree [1]");
     NR_INFO("\t-ssmout <filename>\tFilename of the output mode weights, in standard deviations [none]");
     NR_INFO("");
     NR_INFO("*** Regularisation options:");
@@ -270,8 +270,8 @@ int main(int argc, char **argv) {
     NiftiImage shapeModelImage;
     const char *shapeModelOption = nullptr; // any option that needs a shape model
     bool isGridFree = false;
-    PrecisionType shapeModelWeight = 0.001f;
-    PrecisionType shapeModelTolerance = 0.3f;
+    PrecisionType shapeModelWeight = 0.03f;
+    PrecisionType shapeModelTolerance = 1;
     bool isToleranceSet = false;
     const char *outputModeWeightsName = nullptr;
     const auto isOption = [](const char *arg, const char *name) {
