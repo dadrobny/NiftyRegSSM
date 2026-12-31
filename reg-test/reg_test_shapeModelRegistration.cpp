@@ -4,6 +4,7 @@
 #include "_reg_f3d_ssm.h"
 #include "F3dContent.h"
 #include "reg_test_common.h"
+#include <array>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 /*
@@ -159,6 +160,11 @@ class Registration: public reg_f3d_ssm {
         SetLevelNumber(2);
     }
 
+    /// Return the weights of the similarity, bending energy, linear energy and shape model
+    std::array<float, 4> GetNormalisedWeights() {
+        CheckParameters();
+        return {similarityWeight, bendingEnergyWeight, linearEnergyWeight, modelWeight};
+    }
     double GetWeightedPenalty() const { return currentWSsm; }
     float *GetGridGradient() {
         return static_cast<float *>(dynamic_cast<F3dContent&>(*con).GetTransformationGradient()->data);
@@ -414,6 +420,11 @@ TEST_CASE("Shape model registration refuses what does not fit the model", "[vali
         reg.SetControlPointGridImage(ShapeModel(problem.modelImage).CreateGrid());
         requireRejected("input control point grid");
     }
+    SECTION("Weight") {
+        for (const float weight:
+             {-1.f, std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()})
+            REQUIRE_THROWS_WITH(reg.SetShapeModelWeight(weight), ContainsSubstring("finite and not negative"));
+    }
     SECTION("Tolerance") { REQUIRE_THROWS_WITH(reg.FreeLastLevel(0), ContainsSubstring("has to be positive")); }
     SECTION("Jacobian penalty term") {
         reg.SetJacobianLogWeight(0.1f);
@@ -455,4 +466,20 @@ TEST_CASE("Shape model registration refuses what does not fit the model", "[vali
         reg.SetReferenceMask({});
         requireRejected("does not match the space of the reference image");
     }
+}
+
+TEST_CASE("Shape model registration normalises the weights of all the terms together", "[unit]") {
+    const Problem problem = MakeProblem(false, false);
+    const auto requireWeights = [&](const float weight, const std::array<float, 4>& expected) {
+        Registration reg(problem);
+        reg.SetBendingEnergyWeight(weight);
+        reg.SetLinearEnergyWeight(weight);
+        reg.SetShapeModelWeight(weight);
+        const std::array<float, 4> weights = reg.GetNormalisedWeights();
+        for (size_t i = 0; i < weights.size(); ++i)
+            REQUIRE(std::abs(weights[i] - expected[i]) < 1e-6f);
+    };
+    requireWeights(0.1f, {0.7f, 0.1f, 0.1f, 0.1f});
+    // The penalties keep their ratios, also when they already add up to more than 1 without the shape model
+    requireWeights(1, {0, 1 / 3.f, 1 / 3.f, 1 / 3.f});
 }

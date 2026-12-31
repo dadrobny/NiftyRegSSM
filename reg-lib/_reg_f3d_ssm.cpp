@@ -1,5 +1,6 @@
 #include "_reg_f3d_ssm.h"
 #include "F3dContent.h"
+#include <cmath>
 
 /* *************************************************************** */
 // The spline evaluation relies on the image headers only: the first voxel is on the second node of a grid aligned
@@ -31,6 +32,13 @@ reg_f3d_ssm::reg_f3d_ssm(int refTimePoints, int floTimePoints, const ShapeModel&
     NR_FUNC_CALLED();
 }
 /* *************************************************************** */
+void reg_f3d_ssm::SetShapeModelWeight(float weight) {
+    if (!(weight >= 0) || std::isinf(weight))
+        NR_FATAL_ERROR("The weight of the shape model penalty term has to be finite and not negative");
+    modelWeight = weight;
+    NR_FUNC_CALLED();
+}
+/* *************************************************************** */
 void reg_f3d_ssm::FreeLastLevel(float tolerance) {
     if (!(tolerance > 0))
         NR_FATAL_ERROR("The tolerance of the shape model has to be positive");
@@ -39,7 +47,8 @@ void reg_f3d_ssm::FreeLastLevel(float tolerance) {
 }
 /* *************************************************************** */
 void reg_f3d_ssm::CheckParameters() {
-    reg_f3d<float>::CheckParameters();
+    // reg_f3d only normalises the weights, which is done below for all the terms at once
+    reg_base<float>::CheckParameters();
 
     reg_checkSameDimensionality(inputReference, "reference image", model.GetImage(), "shape model");
     if (jacobianLogWeight > 0)
@@ -51,7 +60,7 @@ void reg_f3d_ssm::CheckParameters() {
         NR_WARN_WFCT("The gradient is unreliable when the modes move the border of the images; a reference mask that "
                      "excludes the border is recommended");
 
-    // Normalise the objective function weights, now with the weight of the model
+    // Normalise the objective function weights
     const float penaltySum = bendingEnergyWeight + linearEnergyWeight + landmarkRegWeight + modelWeight;
     if (penaltySum >= 1) {
         similarityWeight = 0;

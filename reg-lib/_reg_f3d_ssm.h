@@ -39,7 +39,7 @@ class reg_f3d_ssm: public reg_f3d<float> {
 
     /// @brief Set the weight of the penalty term, which is the mean square of the mode weights when the grid is
     /// constrained and ShapeModel::GetPenalty() when it is free
-    void SetShapeModelWeight(float weight) { modelWeight = weight; }
+    void SetShapeModelWeight(float weight);
     /// @brief Optimise the control points at the last level
     /// @param tolerance Typical distance in mm accepted between the control points and the model
     void FreeLastLevel(float tolerance);
