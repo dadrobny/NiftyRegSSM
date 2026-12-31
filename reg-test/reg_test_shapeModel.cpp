@@ -20,6 +20,9 @@
         when that class of transformation is removed.
       - MASK: control points that cannot deform a masked voxel, found by evaluating the spline, have
         no effect on the pose or the number of modes.
+      - PENALTY: the penalty is evaluated from its definition at the estimated weights, which have to give a
+        smaller value than any others. Its gradient is compared to central differences, which are exact for a
+        quadratic function. The model is built with a mask, so that its modes are not orthogonal.
       - GRADIENT: the projected gradient is compared to finite differences of a linear function of the
         generated grid.
 
@@ -451,4 +454,76 @@ TEST_CASE("Shape model rejects invalid inputs", "[unit]") {
             REQUIRE_THROWS_WITH(model.ProjectGradient(otherGrid), ContainsSubstring("does not match"));
         }
     }
+}
+
+TEST_CASE("Shape model penalises the distance to the model", "[unit]") {
+    std::mt19937 gen(0);
+    for (const Geometry& geometry: MakeGeometries()) {
+        DYNAMIC_SECTION(geometry.name) {
+            NiftiImage mask(geometry.reference);
+            auto maskPtr = mask.data();
+            for (size_t i = 0; i < mask.nVoxels(); ++i)
+                maskPtr[i] = i < mask.nVoxels() / 3 ? 1 : 0;
+            ShapeModel model(MakeRandomGrids(geometry.grid, 4, gen), ShapeModel::Pose::Rigid, mask);
+            const float tolerance = 0.4f;
+            model.SetTolerance(tolerance);
+            const size_t modeNumber = model.GetModeNumber();
+            const Field mean = ToField(model.GetImage());
+
+            // The definition, for any weights
+            const auto evaluate = [&](const NiftiImage& grid, const vector<float>& weights) {
+                Field residual = ToField(grid);
+                double penalty = 0;
+                for (size_t i = 0; i < residual.size(); ++i)
+                    residual[i] -= mean[i];
+                for (size_t k = 0; k < modeNumber; ++k) {
+                    const Field mode = ToField(model.GetImage(), k + 1);
+                    for (size_t i = 0; i < residual.size(); ++i)
+                        residual[i] -= weights[k] * mode[i];
+                    penalty += Square(static_cast<double>(weights[k])) / modeNumber;
+                }
+                return penalty + Dot(residual, residual) / (grid.nVoxelsPerVolume() * Square(double(tolerance)));
+            };
+
+            NiftiImage grid = model.CreateGrid();
+            REQUIRE(model.GetPenalty(grid) == 0);
+            vector<float> weights(modeNumber, 0.7f);
+            weights[0] = -1.5f;
+            model.UpdateGrid(weights, grid);
+            grid = AddField(grid, RandomField(grid.nVoxels(), 0.5, gen));
+
+            const vector<float> estimated = model.EstimateWeights(grid);
+            const double penalty = model.GetPenalty(grid);
+            REQUIRE(std::abs(penalty - evaluate(grid, estimated)) < 1e-5 * penalty);
+            for (size_t k = 0; k < modeNumber; ++k) {
+                for (const float step: {-0.05f, 0.05f}) {
+                    vector<float> other(estimated);
+                    other[k] += step;
+                    REQUIRE(evaluate(grid, other) > penalty);
+                }
+            }
+
+            const float penaltyWeight = 0.3f;
+            NiftiImage gradient(grid);
+            auto gradientPtr = gradient.data();
+            std::fill(gradientPtr.begin(), gradientPtr.end(), 1.f);
+            model.AddPenaltyGradient(grid, penaltyWeight, gradient);
+            const Field direction = RandomField(grid.nVoxels(), 1, gen);
+            const double expected =
+                (model.GetPenalty(AddField(grid, direction, 0.5)) - model.GetPenalty(AddField(grid, direction, -0.5)));
+            Field added = ToField(gradient);
+            for (auto& value: added)
+                value -= 1;
+            REQUIRE(std::abs(expected) > 1e-3);
+            REQUIRE(std::abs(Dot(added, direction) - penaltyWeight * expected) < 1e-3 * std::abs(expected));
+        }
+    }
+}
+
+TEST_CASE("Shape model refuses to compute a penalty without a tolerance", "[validation]") {
+    std::mt19937 gen(0);
+    const Geometry geometry = std::move(MakeGeometries().front());
+    ShapeModel model(MakeRandomGrids(geometry.grid, 3, gen));
+    REQUIRE_THROWS_WITH(model.GetPenalty(geometry.grid), ContainsSubstring("has not been set"));
+    REQUIRE_THROWS_WITH(model.SetTolerance(0), ContainsSubstring("has to be positive"));
 }

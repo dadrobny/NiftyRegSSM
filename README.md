@@ -60,7 +60,9 @@ deformation models of Rueckert et al.[5]. It holds the mean grid and the main mo
 of variation, from which new grids are generated.
 reg ssm is the command to build a model and to generate a grid from it.
 With a model, reg f3d optimises the weights of the modes instead of the position of
-every control point, so that the transformation stays within the model.
+every control point, so that the transformation stays within the model. The control
+points can also be optimised at the last level, with a penalty on their distance to the
+model.
 
 The code has been implemented for CPU and GPU architecture. The former
 code is based on the C/C++ language, whereas the later is based on CUDA

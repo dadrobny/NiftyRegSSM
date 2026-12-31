@@ -2,7 +2,9 @@
 #undef USE_OPENCL
 
 #include "_reg_f3d_ssm.h"
+#include "F3dContent.h"
 #include "reg_test_common.h"
+#include <array>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 /*
@@ -19,6 +21,8 @@
       - STEP: a unit step moves the furthest control point by 1 mm, which the stopping criterion relies on.
       - RECOVERY: the known weights are found from zero weights, over two levels, and the output grid is the one
         that the posed model generates from the output weights.
+      - FREE GRID: at the last level, the control points follow a transformation that the model can't generate, and
+        a larger weight of the penalty brings them closer to the model.
       - VALIDATION: what would leave the model, or read outside its grid, is refused.
 
     The mask leaves out the border, where voxels enter and leave the floating image.
@@ -77,7 +81,8 @@ NiftiImage MakeModelImage(const NiftiImage& identityGrid) {
     return model.GetImage();
 }
 
-Problem MakeProblem(const bool is3d, const bool anisotropic) {
+// The deviation, in mm, moves the control points of the known transformation away from the model
+Problem MakeProblem(const bool is3d, const bool anisotropic, const float deviation = 0) {
     // The pyramid only downsamples the axes of the 2D image, which keeps the 3D one small
     using Dims = vector<NiftiImage::dim_t>;
     NiftiImage reference(is3d ? Dims{36, 36, 36} : Dims{64, 64}, NIFTI_TYPE_FLOAT32);
@@ -96,6 +101,9 @@ Problem MakeProblem(const bool is3d, const bool anisotropic) {
     NiftiImage grid = CreateControlPointGrid(reference, kProductionGridSpacing);
     const NiftiImage modelImage = MakeModelImage(grid);
     ShapeModel(modelImage).UpdateGrid(kWeights, grid);
+    float *gridPtr = static_cast<float *>(grid->data);
+    for (size_t i = 0; i < grid.nVoxels(); ++i)
+        gridPtr[i] += deviation * sinf(1.1f * i);
     NiftiImage field = CreateDeformationField(reference);
     reg_spline_getDeformationField(grid, field, nullptr, false, true);
     const float *fieldPtr = static_cast<float *>(field->data);
@@ -152,6 +160,24 @@ class Registration: public reg_f3d_ssm {
         SetLevelNumber(2);
     }
 
+    /// Return the weights of the similarity, bending energy, linear energy and shape model
+    std::array<float, 4> GetNormalisedWeights() {
+        CheckParameters();
+        return {similarityWeight, bendingEnergyWeight, linearEnergyWeight, modelWeight};
+    }
+    double GetWeightedPenalty() const { return currentWSsm; }
+    float *GetGridGradient() {
+        return static_cast<float *>(dynamic_cast<F3dContent&>(*con).GetTransformationGradient()->data);
+    }
+    // Move the control points along a fixed direction
+    void MoveGrid(const float scale) {
+        F3dContent& content = dynamic_cast<F3dContent&>(*con);
+        NiftiImage& grid = content.GetControlPointGrid();
+        float *gridPtr = static_cast<float *>(grid->data);
+        for (size_t i = 0; i < grid.nVoxels(); ++i)
+            gridPtr[i] += scale * cosf(0.7f * i);
+        content.UpdateControlPointGrid();
+    }
     void StartFinestLevel() {
         Initialise();
         InitCurrentLevel(1);
@@ -202,6 +228,15 @@ TEST_CASE("Shape model registration computes the gradient of the weights", "[uni
                 reg.SetLinearEnergyWeight(0.7f);
                 reg.StartFinestLevel();
                 RequireGradient(reg, 0.01);
+            }
+            DYNAMIC_SECTION(name << " model penalty") {
+                Registration reg(problem, platformType);
+                reg.SetShapeModelWeight(1);
+                reg.StartFinestLevel();
+                RequireGradient(reg, 0.01);
+                // The mean of the squared weights
+                reg.GetValue({3.f, -1.f});
+                REQUIRE(std::abs(reg.GetWeightedPenalty() / 5 - 1 / 1.011) < 1e-4);
             }
             DYNAMIC_SECTION(name << " SSD") {
                 Registration reg(problem, platformType);
@@ -284,6 +319,96 @@ TEST_CASE("Shape model registration recovers known weights", "[unit]") {
     }
 }
 
+TEST_CASE("Shape model registration computes the gradient of a free grid", "[unit]") {
+    for (const Problem& problem: MakeProblems()) {
+        for (const auto& platformType: PlatformTypes) {
+            DYNAMIC_SECTION(problem.name << " platform " << int(platformType)) {
+                Registration reg(problem, platformType);
+                reg.SetBendingEnergyWeight(0.3f);
+                reg.SetLinearEnergyWeight(0.3f);
+                reg.SetShapeModelWeight(0.6f);
+                reg.FreeLastLevel(0.5f);
+                reg.StartFinestLevel();
+                // Away from the model, where the penalty has a gradient
+                reg.MoveGrid(0.4f);
+                reg.GetValue({0.f, 0.f});
+                REQUIRE(reg.GetWeightedPenalty() > 0);
+                reg.GetGradient({0.f, 0.f});
+                const float *gradient = reg.GetGridGradient();
+                double projected = 0;
+                for (size_t i = 0; i < ShapeModel(problem.modelImage).CreateGrid().nVoxels(); ++i)
+                    projected += gradient[i] * cosf(0.7f * i);
+                const float step = 0.1f;
+                reg.MoveGrid(step);
+                const double plus = reg.GetValue({0.f, 0.f});
+                reg.MoveGrid(-2 * step);
+                const double minus = reg.GetValue({0.f, 0.f});
+                const double expected = (minus - plus) / (2 * step);
+                INFO(projected << " instead of " << expected);
+                REQUIRE(std::abs(projected - expected) < 0.01 * std::abs(expected));
+            }
+        }
+    }
+}
+
+TEST_CASE("Shape model registration follows a transformation outside the model with a free grid", "[unit]") {
+    for (const bool is3d: {false, true}) {
+        const Problem problem = MakeProblem(is3d, false, 1.5f);
+        for (const auto& platformType: PlatformTypes) {
+            DYNAMIC_SECTION(problem.name << " platform " << int(platformType)) {
+                const auto run = [&](const float weight, const bool isGridFree) {
+                    Registration reg(problem, platformType);
+                    reg.UseSSD(0, true);
+                    reg.SetShapeModelWeight(weight);
+                    reg.SetMaximalIterationNumber(30);
+                    if (isGridFree)
+                        reg.FreeLastLevel(0.5f);
+                    reg.Run();
+                    const NiftiImage warped = reg.GetWarpedImage()[0];
+                    const auto warpedPtr = warped.data();
+                    const auto referencePtr = problem.reference.data();
+                    const auto maskPtr = problem.mask.data();
+                    double difference = 0;
+                    size_t voxelNumber = 0;
+                    for (size_t i = 0; i < warped.nVoxels(); ++i) {
+                        // The warped image is NaN outside the floating image
+                        const double value = warpedPtr[i];
+                        if (value != value || static_cast<float>(maskPtr[i]) == 0)
+                            continue;
+                        difference += Square(value - static_cast<double>(referencePtr[i]));
+                        ++voxelNumber;
+                    }
+                    difference /= voxelNumber;
+
+                    ShapeModel model(problem.modelImage);
+                    model.ApplyPose(problem.pose);
+                    model.SetTolerance(1);
+                    NiftiImage grid = reg.GetControlPointPositionImage(), closest(grid);
+                    const vector<float> weights = model.EstimateWeights(grid);
+                    model.UpdateGrid(weights, closest);
+                    reg_tools_subtractImageFromImage(grid, closest, closest);
+                    const auto residualPtr = closest.data();
+                    double distance = 0;
+                    for (size_t i = 0; i < closest.nVoxels(); ++i)
+                        distance += Square(static_cast<double>(residualPtr[i]));
+                    return std::pair{difference, distance};
+                };
+                const auto constrained = run(0, false);
+                double difference = 0, distance = std::numeric_limits<double>::max();
+                for (const float weight: {1e-5f, 1e-3f}) {
+                    const auto free = run(weight, true);
+                    INFO("weight " << weight << ": difference " << free.first << " after " << difference << " and "
+                                   << constrained.first << " constrained, distance " << free.second);
+                    REQUIRE(free.first < constrained.first);
+                    REQUIRE(free.first > difference);
+                    REQUIRE(free.second < distance);
+                    std::tie(difference, distance) = free;
+                }
+            }
+        }
+    }
+}
+
 TEST_CASE("Shape model registration refuses what does not fit the model", "[validation]") {
     const Problem problem = MakeProblem(true, false);
     Registration reg(problem);
@@ -295,6 +420,12 @@ TEST_CASE("Shape model registration refuses what does not fit the model", "[vali
         reg.SetControlPointGridImage(ShapeModel(problem.modelImage).CreateGrid());
         requireRejected("input control point grid");
     }
+    SECTION("Weight") {
+        for (const float weight:
+             {-1.f, std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()})
+            REQUIRE_THROWS_WITH(reg.SetShapeModelWeight(weight), ContainsSubstring("finite and not negative"));
+    }
+    SECTION("Tolerance") { REQUIRE_THROWS_WITH(reg.FreeLastLevel(0), ContainsSubstring("has to be positive")); }
     SECTION("Jacobian penalty term") {
         reg.SetJacobianLogWeight(0.1f);
         requireRejected("Jacobian penalty term");
@@ -335,4 +466,20 @@ TEST_CASE("Shape model registration refuses what does not fit the model", "[vali
         reg.SetReferenceMask({});
         requireRejected("does not match the space of the reference image");
     }
+}
+
+TEST_CASE("Shape model registration normalises the weights of all the terms together", "[unit]") {
+    const Problem problem = MakeProblem(false, false);
+    const auto requireWeights = [&](const float weight, const std::array<float, 4>& expected) {
+        Registration reg(problem);
+        reg.SetBendingEnergyWeight(weight);
+        reg.SetLinearEnergyWeight(weight);
+        reg.SetShapeModelWeight(weight);
+        const std::array<float, 4> weights = reg.GetNormalisedWeights();
+        for (size_t i = 0; i < weights.size(); ++i)
+            REQUIRE(std::abs(weights[i] - expected[i]) < 1e-6f);
+    };
+    requireWeights(0.1f, {0.7f, 0.1f, 0.1f, 0.1f});
+    // The penalties keep their ratios, also when they already add up to more than 1 without the shape model
+    requireWeights(1, {0, 1 / 3.f, 1 / 3.f, 1 / 3.f});
 }

@@ -38,9 +38,26 @@ class ShapeModel {
     /// @brief Compose the model with an affine, so that it generates pose * grid
     void ApplyPose(const mat44& pose);
 
+    /**
+     * @brief Set the typical distance in mm between a control point and the model. Has to be called before the
+     * functions below, and again if the pose changes
+     *
+     * The penalty of a grid is the smallest value over the weights of
+     * sum_k weights[k]^2 / modeNumber + |grid - model(weights)|^2 / (nodeNumber * tolerance^2)
+     */
+    void SetTolerance(const float tolerance);
+    /// @brief Find the weights that minimise the penalty of a grid
+    vector<float> EstimateWeights(const NiftiImage& grid) const;
+    double GetPenalty(const NiftiImage& grid) const;
+    /// @brief Add the gradient of the penalty, multiplied by a weight, to the gradient of the control points
+    void AddPenaltyGradient(const NiftiImage& grid, const float penaltyWeight, NiftiImage& gridGradient) const;
+
   private:
     NiftiImage model;
+    double residualScale = 0;    // 1 / (nodeNumber * tolerance^2)
+    vector<double> weightSolver; // maps the inner products of the modes and the deviation to the weights
 
     size_t GetDofNumber() const { return model.nVoxelsPerVolume() * model->nu; }
     void CheckGrid(const NiftiImage& grid) const;
+    void SplitDeviation(const NiftiImage& grid, vector<double>& weights, vector<double>& residual) const;
 };

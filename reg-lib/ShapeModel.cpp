@@ -2,6 +2,7 @@
 #include "Eigen/Core"
 #include "Eigen/Eigenvalues"
 #include <array>
+#include <numeric>
 
 /* *************************************************************** */
 static constexpr char modelIntentName[] = "NREG_SSM";
@@ -272,5 +273,87 @@ void ShapeModel::ApplyPose(const mat44& pose) {
     float *modelPtr = static_cast<float *>(model->data);
     for (size_t k = 0; k <= GetModeNumber(); ++k)
         TransformVectors(&modelPtr[k * GetDofNumber()], model.nVoxelsPerVolume(), model->nu, pose, k == 0);
+}
+/* *************************************************************** */
+void ShapeModel::SetTolerance(const float tolerance) {
+    if (!(tolerance > 0))
+        NR_FATAL_ERROR("The tolerance of the shape model has to be positive");
+    const Eigen::Index dofNumber = static_cast<Eigen::Index>(GetDofNumber());
+    const Eigen::Index modeNumber = static_cast<Eigen::Index>(GetModeNumber());
+    residualScale = 1 / (model.nVoxelsPerVolume() * Square(static_cast<double>(tolerance)));
+
+    // The modes are only orthogonal if the model has been built without a mask
+    const Eigen::Map<const Eigen::MatrixXf> modes(static_cast<float *>(model->data) + dofNumber, dofNumber, modeNumber);
+    Eigen::MatrixXd system(modeNumber, modeNumber);
+    for (Eigen::Index k = 0; k < modeNumber; ++k)
+        for (Eigen::Index l = 0; l <= k; ++l)
+            system(k, l) = system(l, k) = residualScale * modes.col(k).cast<double>().dot(modes.col(l).cast<double>()) +
+                                          (k == l ? 1. / modeNumber : 0.);
+    weightSolver.resize(modeNumber * modeNumber);
+    Eigen::Map<Eigen::MatrixXd>(weightSolver.data(), modeNumber, modeNumber) =
+        system.llt().solve(Eigen::MatrixXd::Identity(modeNumber, modeNumber)) * residualScale;
+}
+/* *************************************************************** */
+// Split the deviation of a grid from the mean into the weights that minimise the penalty and the residual
+void ShapeModel::SplitDeviation(const NiftiImage& grid, vector<double>& weights, vector<double>& residual) const {
+    CheckGrid(grid);
+    if (weightSolver.empty())
+        NR_FATAL_ERROR("The tolerance of the shape model has not been set");
+
+    const float *modelPtr = static_cast<float *>(model->data);
+    const float *gridPtr = static_cast<float *>(grid->data);
+    const size_t dofNumber = GetDofNumber();
+    const int modeNumber = static_cast<int>(GetModeNumber());
+    residual.resize(dofNumber);
+    for (size_t i = 0; i < dofNumber; ++i)
+        residual[i] = static_cast<double>(gridPtr[i]) - modelPtr[i];
+
+    vector<double> products(modeNumber);
+    double *productPtr = products.data();
+    double *residualPtr = residual.data();
+#ifdef _OPENMP
+#pragma omp parallel for default(none) shared(dofNumber, modeNumber, modelPtr, residualPtr, productPtr)
+#endif
+    for (int k = 0; k < modeNumber; ++k) {
+        const float *modePtr = &modelPtr[(k + 1) * dofNumber];
+        double sum = 0;
+        for (size_t i = 0; i < dofNumber; ++i)
+            sum += modePtr[i] * residualPtr[i];
+        productPtr[k] = sum;
+    }
+
+    weights.assign(modeNumber, 0);
+    for (int k = 0; k < modeNumber; ++k)
+        for (int l = 0; l < modeNumber; ++l)
+            weights[k] += weightSolver[k * modeNumber + l] * products[l];
+    for (int k = 0; k < modeNumber; ++k) {
+        const float *modePtr = &modelPtr[(k + 1) * dofNumber];
+        for (size_t i = 0; i < dofNumber; ++i)
+            residual[i] -= weights[k] * modePtr[i];
+    }
+}
+/* *************************************************************** */
+vector<float> ShapeModel::EstimateWeights(const NiftiImage& grid) const {
+    vector<double> weights, residual;
+    SplitDeviation(grid, weights, residual);
+    return vector<float>(weights.begin(), weights.end());
+}
+/* *************************************************************** */
+double ShapeModel::GetPenalty(const NiftiImage& grid) const {
+    vector<double> weights, residual;
+    SplitDeviation(grid, weights, residual);
+    return std::inner_product(weights.begin(), weights.end(), weights.begin(), 0.) / weights.size() +
+           std::inner_product(residual.begin(), residual.end(), residual.begin(), 0.) * residualScale;
+}
+/* *************************************************************** */
+void ShapeModel::AddPenaltyGradient(const NiftiImage& grid, const float penaltyWeight, NiftiImage& gridGradient) const {
+    CheckGrid(gridGradient);
+    vector<double> weights, residual;
+    SplitDeviation(grid, weights, residual);
+
+    // The weights minimise the penalty, so their own change does not contribute
+    float *gradientPtr = static_cast<float *>(gridGradient->data);
+    for (size_t i = 0; i < residual.size(); ++i)
+        gradientPtr[i] += static_cast<float>(2 * penaltyWeight * residualScale * residual[i]);
 }
 /* *************************************************************** */
