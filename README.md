@@ -75,6 +75,41 @@ If you are planning to use any of our research, we would be grateful if you
 would be kind enough to cite reference(s) 2 (rigid or affine) and/or
 4 (non-rigid).
 
+### HOW TO REGISTER WITH A SHAPE MODEL?
+
+1. Register one reference image to each training image. The reference and the control
+point spacing have to be the same for all of them, and -vel is not supported.
+```
+reg_aladin -ref reference.nii -flo train1.nii -rigOnly -aff train1.txt
+reg_f3d -ref reference.nii -flo train1.nii -aff train1.txt -cpp train1_cpp.nii
+```
+
+2. Build the model. The mask selects the structure of interest in the reference image.
+The rigid pose of each grid is removed, so that differences in size are part of the model.
+```
+reg_ssm -train train1_cpp.nii train2_cpp.nii train3_cpp.nii -rmask mask.nii -out model.nii
+```
+
+3. Generate the shape at chosen weights to look at a mode, here two standard deviations
+along the first one. The output is a control point grid, as from reg_f3d.
+```
+reg_ssm -model model.nii -w 2 -out mode1_cpp.nii
+```
+
+4. Register a new image. Its pose comes from a rigid registration, and -ssmout writes the
+weights of the modes. A mask that excludes the border of the images is recommended.
+```
+reg_aladin -ref reference.nii -flo new.nii -rigOnly -aff new.txt
+reg_f3d -ref reference.nii -flo new.nii -rmask mask.nii -aff new.txt -ssm model.nii -ssmout weights.txt -cpp new_cpp.nii
+```
+
+By default the transformation stays within the model. A larger -ssmw keeps the weights of
+the modes closer to the mean shape. With -ssmfree, the control points can also leave the
+model at the last level; -ssmtol is the distance in mm that is typically accepted. Use at
+least two levels, so that the constrained result is the starting point. Folding correction
+(-jl), an input grid (-incpp) and restricted axes (-nox, -noy, -noz) can't be used with a
+model.
+
 ### REFERENCES
 
 [1] Ourselin, et al. (2001). Reconstructing a 3D structure from serial
