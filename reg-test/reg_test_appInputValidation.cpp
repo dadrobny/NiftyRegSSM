@@ -694,7 +694,7 @@ TEST_CASE("reg_f3d optimises the mode weights of a shape model", "[apps][ssm]") 
             const RunResult result = Run(in.scratch, "reg_f3d",
                                          { "-ref", is3d ? in.ref3d : in.ref2d, "-flo", is3d ? in.flo3d : in.flo2d,
                                            "-ssm", modelFile, "-ssmout", weightFile, "-aff", affine, "-ln", "1",
-                                           "-maxit", "10", "-cpp", cpp, "-res", res });
+                                           "-ssmw", "0", "-maxit", "10", "-cpp", cpp, "-res", res });
             RequireCompleted(result, cpp);
             REQUIRE_THAT(result.output, ContainsSubstring("a reference mask that excludes the border is recommended"));
 
